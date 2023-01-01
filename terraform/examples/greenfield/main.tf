@@ -1,0 +1,1362 @@
+################################################################################
+# Greenfield Example
+#
+# Creates everything from scratch in a fresh AWS account.
+# Copy this directory to start a new Thinkwork deployment.
+#
+# Usage:
+#   cd terraform/examples/greenfield
+#   cp terraform.tfvars.example terraform.tfvars  # edit with your values
+#   terraform init
+#   terraform workspace new dev                    # or your stage name
+#   terraform plan -var-file=terraform.tfvars
+#   terraform apply -var-file=terraform.tfvars
+################################################################################
+
+terraform {
+  required_version = ">= 1.5"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+    archive = {
+      source  = "hashicorp/archive"
+      version = "~> 2.0"
+    }
+    null = {
+      source  = "hashicorp/null"
+      version = "~> 3.0"
+    }
+    cloudflare = {
+      source  = "cloudflare/cloudflare"
+      version = "~> 4.0"
+    }
+  }
+
+  backend "s3" {
+    bucket         = "thinkwork-terraform-state"
+    key            = "thinkwork/dev/terraform.tfstate"
+    region         = "us-east-1"
+    dynamodb_table = "thinkwork-terraform-locks"
+    encrypt        = true
+  }
+}
+
+provider "aws" {
+  region = var.region
+}
+
+# Cloudflare provider reads its token from the CLOUDFLARE_API_TOKEN env var.
+# Never commit the token to tfvars or source control.
+provider "cloudflare" {}
+
+variable "stage" {
+  description = "Deployment stage — must match the Terraform workspace name"
+  type        = string
+}
+
+variable "region" {
+  description = "AWS region"
+  type        = string
+  default     = "us-east-1"
+}
+
+variable "account_id" {
+  description = "AWS account ID"
+  type        = string
+}
+
+variable "db_password" {
+  description = "Master password for the Aurora cluster"
+  type        = string
+  sensitive   = true
+}
+
+variable "database_engine" {
+  description = "Database engine: 'aurora-serverless' (production) or 'rds-postgres' (dev/test, cheaper)"
+  type        = string
+  default     = "aurora-serverless"
+}
+
+variable "enable_hindsight" {
+  description = "Optional Hindsight add-on alongside the always-on managed memory (ECS+ALB for semantic + graph retrieval)"
+  type        = bool
+  default     = false
+}
+
+variable "enable_cognee" {
+  description = "Enable Cognee as an optional ontology/knowledge-graph add-on. Disabled by default."
+  type        = bool
+  default     = false
+}
+
+variable "cognee_image_uri" {
+  description = "Cognee container image URI pinned to an immutable sha256 digest. Required when enable_cognee = true."
+  type        = string
+  default     = ""
+}
+
+variable "cognee_db_username" {
+  description = "Dedicated PostgreSQL username for Cognee metadata storage."
+  type        = string
+  default     = "thinkwork_cognee"
+}
+
+variable "cognee_db_name" {
+  description = "Dedicated PostgreSQL database name for Cognee metadata storage."
+  type        = string
+  default     = "thinkwork_cognee"
+}
+
+variable "cognee_db_password_secret_arn" {
+  description = "Secrets Manager ARN containing a JSON password field for the dedicated Cognee PostgreSQL user. Required when enable_cognee = true."
+  type        = string
+  default     = ""
+}
+
+variable "cognee_allowed_internal_cidr_blocks" {
+  description = "CIDR blocks allowed to reach the internal Cognee ALB."
+  type        = list(string)
+  default     = []
+}
+
+variable "cognee_allowed_internal_security_group_ids" {
+  description = "Security group IDs allowed to reach the internal Cognee ALB."
+  type        = list(string)
+  default     = []
+}
+
+variable "cognee_backend_mode" {
+  description = "Cognee backend mode. dogfood uses EFS-backed local stores; remote requires graph/vector URLs."
+  type        = string
+  default     = "dogfood"
+}
+
+variable "cognee_desired_count" {
+  description = "Desired Cognee task count. Dogfood mode must stay at 1."
+  type        = number
+  default     = 1
+}
+
+variable "cognee_llm_provider" {
+  description = "Cognee LLM provider."
+  type        = string
+  default     = "bedrock"
+}
+
+variable "cognee_llm_model" {
+  description = "Cognee LLM model."
+  type        = string
+  default     = "bedrock/amazon.nova-lite-v1:0"
+}
+
+variable "cognee_llm_api_key_secret_arn" {
+  description = "Optional Secrets Manager ARN for non-Bedrock Cognee LLM provider API key."
+  type        = string
+  default     = ""
+}
+
+variable "cognee_embedding_provider" {
+  description = "Cognee embedding provider."
+  type        = string
+  default     = "bedrock"
+}
+
+variable "cognee_embedding_model" {
+  description = "Cognee embedding model."
+  type        = string
+  default     = "amazon.titan-embed-text-v2:0"
+}
+
+variable "cognee_embedding_dimensions" {
+  description = "Cognee embedding dimensions."
+  type        = number
+  default     = 1024
+}
+
+variable "cognee_embedding_api_key_secret_arn" {
+  description = "Optional Secrets Manager ARN for non-Bedrock Cognee embedding provider API key."
+  type        = string
+  default     = ""
+}
+
+variable "cognee_vector_db_provider" {
+  description = "Cognee vector store provider."
+  type        = string
+  default     = "lancedb"
+}
+
+variable "cognee_vector_db_url" {
+  description = "Cognee vector store URL. Empty uses the dogfood local default."
+  type        = string
+  default     = ""
+}
+
+variable "cognee_vector_db_key_secret_arn" {
+  description = "Optional Secrets Manager ARN for remote Cognee vector store credentials."
+  type        = string
+  default     = ""
+}
+
+variable "cognee_graph_database_provider" {
+  description = "Cognee graph store provider."
+  type        = string
+  default     = "kuzu"
+}
+
+variable "cognee_graph_database_url" {
+  description = "Cognee graph store URL. Empty uses the dogfood local default."
+  type        = string
+  default     = ""
+}
+
+variable "cognee_graph_database_username" {
+  description = "Optional Cognee graph store username."
+  type        = string
+  default     = ""
+}
+
+variable "cognee_graph_database_password_secret_arn" {
+  description = "Optional Secrets Manager ARN for remote Cognee graph store password."
+  type        = string
+  default     = ""
+}
+
+variable "cognee_bedrock_model_resource_arns" {
+  description = "Explicit Bedrock model ARNs Cognee may invoke when a Bedrock provider is selected."
+  type        = list(string)
+  default     = []
+}
+
+variable "cognee_kms_key_arns" {
+  description = "Optional KMS key ARNs needed to decrypt Cognee-injected secrets."
+  type        = list(string)
+  default     = []
+}
+
+variable "twenty_provisioned" {
+  description = "Provision the retained Twenty CRM managed-app substrate. Runtime can be parked independently with twenty_runtime_enabled."
+  type        = bool
+  default     = false
+}
+
+variable "twenty_runtime_enabled" {
+  description = "Run Twenty CRM server/worker tasks when the retained substrate is provisioned."
+  type        = bool
+  default     = false
+}
+
+variable "twenty_image_uri" {
+  description = "Twenty CRM container image URI pinned to an immutable sha256 digest. Required when twenty_provisioned = true."
+  type        = string
+  default     = ""
+}
+
+variable "twenty_db_username" {
+  description = "Dedicated PostgreSQL username for Twenty CRM."
+  type        = string
+  default     = "thinkwork_twenty"
+}
+
+variable "twenty_db_name" {
+  description = "Dedicated PostgreSQL database name for Twenty CRM."
+  type        = string
+  default     = "thinkwork_twenty"
+}
+
+variable "twenty_db_url_secret_arn" {
+  description = "Secrets Manager ARN containing a JSON PG_DATABASE_URL field for the dedicated Twenty database. Required when twenty_provisioned = true."
+  type        = string
+  default     = ""
+}
+
+variable "twenty_encryption_key_secret_arn" {
+  description = "Secrets Manager ARN containing a JSON ENCRYPTION_KEY field for Twenty. Required when twenty_provisioned = true."
+  type        = string
+  default     = ""
+}
+
+variable "twenty_email_from_address" {
+  description = "Verified SES sender address for Twenty app emails. Leave empty to derive noreply@ses_inbound_domain."
+  type        = string
+  default     = ""
+}
+
+variable "twenty_email_from_name" {
+  description = "Display name for Twenty app email From headers."
+  type        = string
+  default     = "ThinkWork CRM"
+}
+
+variable "twenty_public_url" {
+  description = "Public HTTPS URL for Twenty CRM. Leave empty to derive https://crm.<www_domain>."
+  type        = string
+  default     = ""
+}
+
+variable "twenty_certificate_arn" {
+  description = "ACM certificate ARN for the Twenty public ALB. Leave empty to create a dedicated crm.<www_domain> certificate when Twenty is provisioned."
+  type        = string
+  default     = ""
+}
+
+variable "kestra_provisioned" {
+  description = "Provision the retained Kestra managed-app substrate. Runtime can be parked independently with kestra_runtime_enabled."
+  type        = bool
+  default     = false
+}
+
+variable "kestra_runtime_enabled" {
+  description = "Run the Kestra service when the retained substrate is provisioned."
+  type        = bool
+  default     = false
+}
+
+variable "kestra_image_uri" {
+  description = "Kestra container image URI pinned to an immutable sha256 digest. Required when kestra_provisioned = true."
+  type        = string
+  default     = ""
+}
+
+variable "kestra_db_username" {
+  description = "Dedicated PostgreSQL username for Kestra."
+  type        = string
+  default     = "thinkwork_kestra"
+}
+
+variable "kestra_db_name" {
+  description = "Dedicated PostgreSQL database name for Kestra."
+  type        = string
+  default     = "thinkwork_kestra"
+}
+
+variable "kestra_db_password_secret_arn" {
+  description = "Secrets Manager ARN containing a JSON password field for the dedicated Kestra database user. Required when kestra_provisioned = true."
+  type        = string
+  default     = ""
+}
+
+variable "kestra_basic_auth_secret_arn" {
+  description = "Secrets Manager ARN containing JSON username/password fields for the Kestra UI/API service credential. Required when kestra_provisioned = true."
+  type        = string
+  default     = ""
+}
+
+variable "kestra_public_url" {
+  description = "Public HTTPS URL for Kestra. Leave empty to derive https://orchestrate.<www_domain>."
+  type        = string
+  default     = ""
+}
+
+variable "kestra_certificate_arn" {
+  description = "ACM certificate ARN for the Kestra public ALB. Leave empty to create a dedicated orchestrate.<www_domain> certificate when Kestra is provisioned."
+  type        = string
+  default     = ""
+}
+
+variable "kestra_desired_count" {
+  description = "Desired Kestra standalone task count when kestra_runtime_enabled is true."
+  type        = number
+  default     = 1
+}
+
+variable "kestra_storage_bucket_name" {
+  description = "Optional explicit S3 bucket name for Kestra internal storage."
+  type        = string
+  default     = ""
+}
+
+variable "kestra_storage_force_destroy" {
+  description = "Whether Terraform may delete non-empty Kestra internal storage buckets during destroy. Enable only for explicitly approved destructive teardown."
+  type        = bool
+  default     = false
+}
+
+variable "kestra_allowed_public_cidr_blocks" {
+  description = "CIDR blocks allowed to reach the public Kestra HTTPS ALB."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
+}
+
+variable "kestra_kms_key_arns" {
+  description = "Optional KMS key ARNs needed to decrypt Kestra-injected secrets."
+  type        = list(string)
+  default     = []
+}
+
+variable "google_oauth_client_id" {
+  description = "Google OAuth client ID (optional — leave empty to skip Google login)"
+  type        = string
+  default     = ""
+}
+
+variable "google_oauth_client_secret" {
+  description = "Google OAuth client secret"
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "pre_signup_lambda_zip" {
+  description = "Path to the Cognito pre-signup Lambda zip"
+  type        = string
+  default     = ""
+}
+
+variable "lambda_zips_dir" {
+  description = "Local directory containing Lambda zip artifacts (from pnpm build:lambdas)"
+  type        = string
+  default     = ""
+}
+
+variable "lambda_artifact_bucket" {
+  description = "S3 bucket containing Lambda release artifacts. Mutually exclusive with lambda_zips_dir."
+  type        = string
+  default     = ""
+}
+
+variable "lambda_artifact_prefix" {
+  description = "S3 key prefix containing Lambda release artifacts, for example releases/v1.2.3/lambdas."
+  type        = string
+  default     = "latest/lambdas"
+}
+
+variable "require_lambda_artifacts" {
+  description = "Fail planning unless either lambda_zips_dir or lambda_artifact_bucket/lambda_artifact_prefix is configured."
+  type        = bool
+  default     = false
+}
+
+variable "enable_workspace_orchestration" {
+  description = "Enable S3 EventBridge/SQS routing and the workspace event dispatcher for folder-native workspace orchestration."
+  type        = bool
+  default     = false
+}
+
+variable "api_auth_secret" {
+  description = "Shared secret for inter-service API authentication"
+  type        = string
+  sensitive   = true
+  default     = ""
+}
+
+variable "platform_operator_emails" {
+  description = "Comma-separated email allowlist for operator-gated GraphQL mutations."
+  type        = string
+  default     = ""
+}
+
+variable "www_domain" {
+  description = "Public website apex domain (e.g. thinkwork.ai). Leave empty to skip the custom domain and DNS wiring."
+  type        = string
+  default     = ""
+}
+
+variable "cloudflare_zone_id" {
+  description = "Cloudflare zone ID for var.www_domain. Non-secret. Required when www_domain is set."
+  type        = string
+  default     = ""
+}
+
+variable "ses_parent_domain" {
+  description = "Parent domain for tenant-scoped Space email addresses (e.g. thinkwork.ai). Leave empty to skip SES inbound resources."
+  type        = string
+  default     = ""
+}
+
+variable "ses_inbound_domain" {
+  description = "Legacy delegated subdomain for agent email (e.g. agents.thinkwork.ai). Keep configured until legacy-address retirement notices are no longer needed."
+  type        = string
+  default     = ""
+}
+
+variable "tenant_slugs" {
+  description = "Tenant slugs to provision as SES receiving subdomains under ses_parent_domain. Each slug creates <slug>.<ses_parent_domain>."
+  type        = set(string)
+  default     = []
+}
+
+variable "stripe_price_ids_json" {
+  description = "JSON object mapping internal plan names to Stripe price IDs for this stage, e.g. {\"starter\":\"price_...\",\"team\":\"price_...\"}. Non-secret; per-stage. Exposed to Lambdas as STRIPE_PRICE_IDS_JSON env var. The secret keys themselves live in AWS Secrets Manager at thinkwork/<stage>/stripe/api-credentials — never in tfvars."
+  type        = string
+  default     = "{}"
+}
+
+variable "wiki_compile_model_id" {
+  description = <<-EOT
+    Bedrock model id the wiki-compile Lambda uses for the leaf planner,
+    aggregation planner, and section writer. Any Converse-compatible
+    model works; change without a code deploy.
+
+    Default: openai.gpt-oss-120b-1:0 (strong output quality at a lower
+    per-minute throttle risk than Claude Haiku 4.5 on shared dev
+    accounts). Swap to us.anthropic.claude-haiku-4-5-20251001-v1:0 for
+    Claude, or amazon.nova-micro-v1:0 for a low-cost spike.
+  EOT
+  type        = string
+  default     = "openai.gpt-oss-120b-1:0"
+}
+
+variable "requester_idle_memory_learning_enabled" {
+  description = "Enable requester-scoped 15-minute idle memory learning."
+  type        = bool
+  default     = true
+}
+
+variable "requester_memory_dreaming_enabled" {
+  description = "Enable recurring requester memory dreaming sweeps."
+  type        = bool
+  default     = true
+}
+
+variable "requester_memory_dreaming_schedule_expression" {
+  description = "EventBridge Scheduler expression for requester memory dreaming sweeps."
+  type        = string
+  default     = "cron(30 4 * * ? *)"
+}
+
+variable "requester_memory_dreaming_model_id" {
+  description = "Bedrock Converse model id for requester memory REM reflection."
+  type        = string
+  default     = "openai.gpt-oss-120b-1:0"
+}
+
+variable "company_brain_source_agent_model_id" {
+  description = <<-EOT
+    Bedrock model id the GraphQL Company Brain source-agent runtime uses
+    for JSON tool/action turns. Defaults to Claude Haiku 4.5 for reliable
+    action JSON while wiki compile can stay on gpt-oss for throughput.
+  EOT
+  type        = string
+  default     = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+}
+
+variable "wiki_aggregation_pass_enabled" {
+  description = <<-EOT
+    Feature flag for the wiki aggregation pass — the second LLM call
+    per compile job that builds parent/hub rollup sections and promotes
+    dense sections into their own topic pages.
+
+    Accepts a string so the Lambda reads the env var verbatim; must be
+    "true" / "1" / "yes" to enable. Set to "false" to stop the pipeline
+    after the leaf pass (no rollups, no promotions).
+  EOT
+  type        = string
+  default     = "true"
+}
+
+variable "google_places_api_key" {
+  description = <<-EOT
+    Google Places API (New) key used by wiki-compile to enrich POI records
+    with city/state/country hierarchy during compile. When empty, compile
+    gracefully degrades to metadata-only place rows (no hierarchy, no
+    backing pages), so this is opt-in. Stored as a SecureString at
+    /thinkwork/<stage>/google-places/api-key — see
+    terraform/modules/app/lambda-api/handlers.tf for the SSM resource.
+
+    The parameter's value has lifecycle.ignore_changes set, so you can
+    rotate via `aws ssm put-parameter --overwrite` without terraform
+    fighting you on the next apply.
+  EOT
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "mapbox_public_token" {
+  description = <<-EOT
+    Mapbox public pk.* token consumed by the apps/web MapView primitive
+    (in @thinkwork/computer-stdlib) for inline map tile rendering inside
+    generated applets. Flows through to scripts/build-web.sh →
+    apps/web/.env.production as VITE_MAPBOX_PUBLIC_TOKEN.
+
+    Mapbox tokens are designed to ship in public bundles; URL allowlist
+    on the Mapbox dashboard is the security boundary. Restrict the token
+    to the deployed `computer.<apex>` host (and any dev hosts).
+
+    Empty string is acceptable: MapView falls back to OpenStreetMap tiles
+    when the build-time env var is unset, so dev environments without an
+    operator-provisioned token still render maps.
+  EOT
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "wiki_deterministic_linking_enabled" {
+  description = <<-EOT
+    Feature flag for deterministic compile-time link emission:
+      - city/journal parent references from parent-expander candidates
+      - entity↔entity co-mention edges via wiki_section_sources
+
+    Accepts a string so the Lambda reads the env var verbatim; must be
+    "true" / "1" / "yes" to enable. Rollback is a targeted DELETE:
+    `DELETE FROM wiki_page_links WHERE context LIKE 'deterministic:%' OR
+    context LIKE 'co_mention:%'` — provenance is preserved on every row.
+  EOT
+  type        = string
+  default     = "true"
+}
+
+variable "agentcore_code_interpreter_id" {
+  description = "AgentCore Code Interpreter id used by routine-task-python for SFN python recipe states."
+  type        = string
+  default     = ""
+}
+
+variable "agentcore_memory_id" {
+  description = "Optional pre-existing AgentCore Memory resource ID. When set, skips memory auto-provisioning and reuses this ID."
+  type        = string
+  default     = ""
+}
+
+variable "mcp_custom_domain" {
+  description = <<-EOT
+    MCP custom domain (e.g. "mcp.thinkwork.ai"). Empty disables the
+    custom-domain setup — the MCP endpoint stays reachable at the API
+    Gateway execute-api URL. When set, an ACM cert is created on the
+    first apply; flip `mcp_custom_domain_ready = true` on a second
+    apply after DNS validation completes. See
+    docs/solutions/patterns/mcp-custom-domain-setup-2026-04-23.md.
+  EOT
+  type        = string
+  default     = ""
+}
+
+variable "mcp_custom_domain_ready" {
+  description = <<-EOT
+    Second-apply gate for the MCP custom domain. Stays false on the
+    first apply (cert creation + DNS validation). Flip to true after
+    ACM shows the cert as ISSUED so the second apply can create the
+    API Gateway custom domain + mapping. Ignored when
+    mcp_custom_domain is empty.
+  EOT
+  type        = bool
+  default     = false
+}
+
+locals {
+  www_dns_enabled = var.www_domain != "" && var.cloudflare_zone_id != ""
+  docs_domain     = var.www_domain != "" ? "docs.${var.www_domain}" : ""
+  app_domain      = var.www_domain != "" ? "app.${var.www_domain}" : ""
+  computer_domain = var.www_domain != "" ? "computer.${var.www_domain}" : ""
+  sandbox_domain  = var.www_domain != "" ? "sandbox.${var.www_domain}" : ""
+  api_domain      = var.www_domain != "" ? "api.${var.www_domain}" : ""
+  crm_domain      = var.www_domain != "" ? "crm.${var.www_domain}" : ""
+  twenty_url      = var.twenty_public_url != "" ? var.twenty_public_url : (local.crm_domain != "" ? "https://${local.crm_domain}" : "")
+  kestra_domain   = var.www_domain != "" ? "orchestrate.${var.www_domain}" : ""
+  kestra_url      = var.kestra_public_url != "" ? var.kestra_public_url : (local.kestra_domain != "" ? "https://${local.kestra_domain}" : "")
+
+  twenty_managed_certificate_enabled = local.www_dns_enabled && var.twenty_provisioned && var.twenty_certificate_arn == "" && local.crm_domain != ""
+  kestra_managed_certificate_enabled = local.www_dns_enabled && var.kestra_provisioned && var.kestra_certificate_arn == "" && local.kestra_domain != ""
+}
+
+resource "aws_acm_certificate" "computer_sandbox" {
+  count = local.www_dns_enabled ? 1 : 0
+
+  domain_name       = local.sandbox_domain
+  validation_method = "DNS"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  tags = {
+    Name = "thinkwork-${var.stage}-computer-sandbox"
+  }
+}
+
+resource "cloudflare_record" "computer_sandbox_acm_validation" {
+  for_each = {
+    for dvo in flatten([
+      for cert in aws_acm_certificate.computer_sandbox : tolist(cert.domain_validation_options)
+      ]) : dvo.domain_name => {
+      name  = dvo.resource_record_name
+      value = dvo.resource_record_value
+      type  = dvo.resource_record_type
+    }
+  }
+
+  zone_id = var.cloudflare_zone_id
+  name    = trimsuffix(each.value.name, ".")
+  content = trimsuffix(each.value.value, ".")
+  type    = each.value.type
+  ttl     = 60
+  proxied = false
+  comment = "ACM DNS validation for ${each.key}"
+
+  allow_overwrite = true
+}
+
+resource "aws_acm_certificate_validation" "computer_sandbox" {
+  count = local.www_dns_enabled ? 1 : 0
+
+  certificate_arn = aws_acm_certificate.computer_sandbox[0].arn
+  validation_record_fqdns = [
+    for record in cloudflare_record.computer_sandbox_acm_validation : record.hostname
+  ]
+}
+
+resource "aws_acm_certificate" "twenty" {
+  count = local.twenty_managed_certificate_enabled ? 1 : 0
+
+  domain_name       = local.crm_domain
+  validation_method = "DNS"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  tags = {
+    Name = "thinkwork-${var.stage}-twenty"
+  }
+}
+
+resource "cloudflare_record" "twenty_acm_validation" {
+  for_each = {
+    for dvo in flatten([
+      for cert in aws_acm_certificate.twenty : tolist(cert.domain_validation_options)
+      ]) : dvo.domain_name => {
+      name  = dvo.resource_record_name
+      value = dvo.resource_record_value
+      type  = dvo.resource_record_type
+    }
+  }
+
+  zone_id = var.cloudflare_zone_id
+  name    = trimsuffix(each.value.name, ".")
+  content = trimsuffix(each.value.value, ".")
+  type    = each.value.type
+  ttl     = 60
+  proxied = false
+  comment = "ACM DNS validation for ${each.key}"
+
+  allow_overwrite = true
+}
+
+resource "aws_acm_certificate_validation" "twenty" {
+  count = local.twenty_managed_certificate_enabled ? 1 : 0
+
+  certificate_arn = aws_acm_certificate.twenty[0].arn
+  validation_record_fqdns = [
+    for record in cloudflare_record.twenty_acm_validation : record.hostname
+  ]
+}
+
+resource "aws_acm_certificate" "kestra" {
+  count = local.kestra_managed_certificate_enabled ? 1 : 0
+
+  domain_name       = local.kestra_domain
+  validation_method = "DNS"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  tags = {
+    Name = "thinkwork-${var.stage}-kestra"
+  }
+}
+
+resource "cloudflare_record" "kestra_acm_validation" {
+  for_each = {
+    for dvo in flatten([
+      for cert in aws_acm_certificate.kestra : tolist(cert.domain_validation_options)
+      ]) : dvo.domain_name => {
+      name  = dvo.resource_record_name
+      value = dvo.resource_record_value
+      type  = dvo.resource_record_type
+    }
+  }
+
+  zone_id = var.cloudflare_zone_id
+  name    = trimsuffix(each.value.name, ".")
+  content = trimsuffix(each.value.value, ".")
+  type    = each.value.type
+  ttl     = 60
+  proxied = false
+  comment = "ACM DNS validation for ${each.key}"
+
+  allow_overwrite = true
+}
+
+resource "aws_acm_certificate_validation" "kestra" {
+  count = local.kestra_managed_certificate_enabled ? 1 : 0
+
+  certificate_arn = aws_acm_certificate.kestra[0].arn
+  validation_record_fqdns = [
+    for record in cloudflare_record.kestra_acm_validation : record.hostname
+  ]
+}
+
+moved {
+  from = module.www_dns[0].cloudflare_record.acm_validation["crm.thinkwork.ai"]
+  to   = cloudflare_record.twenty_acm_validation["crm.thinkwork.ai"]
+}
+
+module "thinkwork" {
+  source = "../../modules/thinkwork"
+
+  stage      = var.stage
+  region     = var.region
+  account_id = var.account_id
+
+  db_password                                = var.db_password
+  database_engine                            = var.database_engine
+  enable_hindsight                           = var.enable_hindsight
+  enable_cognee                              = var.enable_cognee
+  cognee_image_uri                           = var.cognee_image_uri
+  cognee_db_username                         = var.cognee_db_username
+  cognee_db_name                             = var.cognee_db_name
+  cognee_db_password_secret_arn              = var.cognee_db_password_secret_arn
+  cognee_allowed_internal_cidr_blocks        = var.cognee_allowed_internal_cidr_blocks
+  cognee_allowed_internal_security_group_ids = var.cognee_allowed_internal_security_group_ids
+  cognee_backend_mode                        = var.cognee_backend_mode
+  cognee_desired_count                       = var.cognee_desired_count
+  cognee_llm_provider                        = var.cognee_llm_provider
+  cognee_llm_model                           = var.cognee_llm_model
+  cognee_llm_api_key_secret_arn              = var.cognee_llm_api_key_secret_arn
+  cognee_embedding_provider                  = var.cognee_embedding_provider
+  cognee_embedding_model                     = var.cognee_embedding_model
+  cognee_embedding_dimensions                = var.cognee_embedding_dimensions
+  cognee_embedding_api_key_secret_arn        = var.cognee_embedding_api_key_secret_arn
+  cognee_vector_db_provider                  = var.cognee_vector_db_provider
+  cognee_vector_db_url                       = var.cognee_vector_db_url
+  cognee_vector_db_key_secret_arn            = var.cognee_vector_db_key_secret_arn
+  cognee_graph_database_provider             = var.cognee_graph_database_provider
+  cognee_graph_database_url                  = var.cognee_graph_database_url
+  cognee_graph_database_username             = var.cognee_graph_database_username
+  cognee_graph_database_password_secret_arn  = var.cognee_graph_database_password_secret_arn
+  cognee_bedrock_model_resource_arns         = var.cognee_bedrock_model_resource_arns
+  cognee_kms_key_arns                        = var.cognee_kms_key_arns
+  twenty_provisioned                         = var.twenty_provisioned
+  twenty_runtime_enabled                     = var.twenty_runtime_enabled
+  twenty_image_uri                           = var.twenty_image_uri
+  twenty_db_username                         = var.twenty_db_username
+  twenty_db_name                             = var.twenty_db_name
+  twenty_db_url_secret_arn                   = var.twenty_db_url_secret_arn
+  twenty_encryption_key_secret_arn           = var.twenty_encryption_key_secret_arn
+  twenty_email_from_address                  = var.twenty_email_from_address
+  twenty_email_from_name                     = var.twenty_email_from_name
+  twenty_public_url                          = local.twenty_url
+  twenty_certificate_arn                     = var.twenty_certificate_arn != "" ? var.twenty_certificate_arn : (local.twenty_managed_certificate_enabled ? aws_acm_certificate_validation.twenty[0].certificate_arn : "")
+  kestra_provisioned                         = var.kestra_provisioned
+  kestra_runtime_enabled                     = var.kestra_runtime_enabled
+  kestra_image_uri                           = var.kestra_image_uri
+  kestra_db_username                         = var.kestra_db_username
+  kestra_db_name                             = var.kestra_db_name
+  kestra_db_password_secret_arn              = var.kestra_db_password_secret_arn
+  kestra_basic_auth_secret_arn               = var.kestra_basic_auth_secret_arn
+  kestra_public_url                          = local.kestra_url
+  kestra_certificate_arn                     = var.kestra_certificate_arn != "" ? var.kestra_certificate_arn : (local.kestra_managed_certificate_enabled ? aws_acm_certificate_validation.kestra[0].certificate_arn : "")
+  kestra_desired_count                       = var.kestra_desired_count
+  kestra_storage_bucket_name                 = var.kestra_storage_bucket_name
+  kestra_storage_force_destroy               = var.kestra_storage_force_destroy
+  kestra_allowed_public_cidr_blocks          = var.kestra_allowed_public_cidr_blocks
+  kestra_kms_key_arns                        = var.kestra_kms_key_arns
+  google_oauth_client_id                     = var.google_oauth_client_id
+  google_oauth_client_secret                 = var.google_oauth_client_secret
+  pre_signup_lambda_zip                      = var.pre_signup_lambda_zip
+  lambda_zips_dir                            = var.lambda_zips_dir
+  lambda_artifact_bucket                     = var.lambda_artifact_bucket
+  lambda_artifact_prefix                     = var.lambda_artifact_prefix
+  require_lambda_artifacts                   = var.require_lambda_artifacts
+  enable_workspace_orchestration             = var.enable_workspace_orchestration
+  api_auth_secret                            = var.api_auth_secret
+  platform_operator_emails                   = var.platform_operator_emails
+
+  # Public website custom domain (optional — wired only when www_domain is set)
+  www_domain          = var.www_domain
+  www_certificate_arn = local.www_dns_enabled ? module.www_dns[0].certificate_arn : ""
+
+  # Docs site custom domain (derived from www_domain — docs.<apex>). The
+  # same ACM cert covers apex + www + docs + app/computer so every distribution
+  # shares it.
+  docs_domain          = local.www_dns_enabled ? local.docs_domain : ""
+  docs_certificate_arn = local.www_dns_enabled ? module.www_dns[0].certificate_arn : ""
+
+  # End-user app custom domain (derived from www_domain — app.<apex>).
+  # Same ACM cert covers it via the include_app SAN gate on www_dns.
+  app_domain          = local.www_dns_enabled ? local.app_domain : ""
+  app_certificate_arn = local.www_dns_enabled ? module.www_dns[0].certificate_arn : ""
+
+  # Deprecated compatibility host (derived from www_domain — computer.<apex>).
+  # www-dns redirects this host to app.<apex> while old bookmarks/OAuth
+  # callbacks are still in circulation.
+  computer_domain          = local.www_dns_enabled ? local.computer_domain : ""
+  computer_certificate_arn = local.www_dns_enabled ? module.www_dns[0].certificate_arn : ""
+
+  # Computer iframe sandbox (derived from www_domain — sandbox.<apex>).
+  # Uses its own ACM certificate so sandbox bootstrap/rotation cannot replace
+  # the shared apex/www/docs/app/computer/api certificate.
+  computer_sandbox_domain                 = local.www_dns_enabled ? local.sandbox_domain : ""
+  computer_sandbox_certificate_arn        = local.www_dns_enabled ? aws_acm_certificate_validation.computer_sandbox[0].certificate_arn : ""
+  computer_sandbox_allowed_parent_origins = local.www_dns_enabled ? "https://${local.app_domain}" : ""
+
+  # SES inbound email subdomains (delegated Route53 subzones).
+  ses_inbound_domain = var.ses_inbound_domain
+  ses_parent_domain  = var.ses_parent_domain
+  ses_tenant_slugs   = var.tenant_slugs
+
+  # Wiki compile Lambda config. Pinned so unrelated terraform applies
+  # don't wipe the Bedrock model or the aggregation flag back to
+  # whatever the Lambda env defaults to.
+  wiki_compile_model_id                         = var.wiki_compile_model_id
+  company_brain_source_agent_model_id           = var.company_brain_source_agent_model_id
+  wiki_aggregation_pass_enabled                 = var.wiki_aggregation_pass_enabled
+  wiki_deterministic_linking_enabled            = var.wiki_deterministic_linking_enabled
+  google_places_api_key                         = var.google_places_api_key
+  requester_idle_memory_learning_enabled        = var.requester_idle_memory_learning_enabled
+  requester_memory_dreaming_enabled             = var.requester_memory_dreaming_enabled
+  requester_memory_dreaming_schedule_expression = var.requester_memory_dreaming_schedule_expression
+  requester_memory_dreaming_model_id            = var.requester_memory_dreaming_model_id
+  agentcore_code_interpreter_id                 = var.agentcore_code_interpreter_id
+  agentcore_memory_id                           = var.agentcore_memory_id
+
+  # Mapbox public token for apps/web MapView primitive. Flows through
+  # to scripts/build-web.sh → VITE_MAPBOX_PUBLIC_TOKEN.
+  mapbox_public_token = var.mapbox_public_token
+
+  # Stripe billing — internal-plan → price-id map (per-stage, non-secret).
+  stripe_price_ids_json = var.stripe_price_ids_json
+
+  # MCP custom domain (e.g. mcp.thinkwork.ai). Two-apply flow: the first
+  # apply creates the ACM cert (mcp_custom_domain_ready=false), the
+  # second apply attaches the domain + API mapping after DNS validation
+  # (mcp_custom_domain_ready=true). Runbook:
+  # docs/solutions/patterns/mcp-custom-domain-setup-2026-04-23.md
+  mcp_custom_domain       = var.mcp_custom_domain
+  mcp_custom_domain_ready = var.mcp_custom_domain_ready
+
+  # Greenfield: create everything (all defaults are true)
+}
+
+################################################################################
+# Public Website DNS (Cloudflare zone, ACM cert, www→apex redirect, docs)
+################################################################################
+
+module "www_dns" {
+  count  = local.www_dns_enabled ? 1 : 0
+  source = "../../modules/app/www-dns"
+
+  stage                  = var.stage
+  domain                 = var.www_domain
+  cloudflare_zone_id     = var.cloudflare_zone_id
+  cloudfront_domain_name = module.thinkwork.www_distribution_domain
+
+  # Docs: include_docs is a plain bool (no output reference) so the
+  # ACM cert SAN list doesn't depend on the docs distribution output,
+  # which itself depends on the cert. docs_cloudfront_domain_name is
+  # read only after the cert is created, for the CNAME record.
+  include_docs                = true
+  docs_cloudfront_domain_name = module.thinkwork.docs_distribution_domain
+
+  # End-user app: canonical app.<apex> host. The compatibility output names
+  # still use computer_* while the source path is apps/web.
+  include_app                = true
+  app_cloudfront_domain_name = module.thinkwork.app_distribution_domain
+
+  # Compatibility host: computer.<apex> redirects to app.<apex> while old
+  # bookmarks and OAuth callbacks are still in circulation.
+  include_computer = true
+
+  # Computer iframe sandbox: same cycle-avoidance pattern as computer.
+  include_computer_sandbox                = true
+  computer_sandbox_cloudfront_domain_name = module.thinkwork.computer_sandbox_distribution_domain
+
+  # API custom domain (api.<apex>). Same cycle-avoidance — the ACM cert SAN
+  # list is gated on include_api (a plain bool), while api_gateway_id (which
+  # the cert doesn't depend on) is read at record-creation time.
+  include_api            = true
+  api_gateway_id         = module.thinkwork.api_id
+  api_gateway_stage_name = "$default"
+
+  # Twenty CRM custom domain (crm.<apex>). CRM uses its own ACM certificate;
+  # this module owns only the public CNAME to the ALB.
+  include_crm      = var.twenty_provisioned
+  crm_alb_dns_name = module.thinkwork.twenty_alb_dns_name != null ? module.thinkwork.twenty_alb_dns_name : ""
+
+  # Kestra orchestration custom domain (orchestrate.<apex>). Kestra uses its
+  # own ACM certificate; this module owns only the public CNAME to the ALB.
+  include_kestra      = var.kestra_provisioned
+  kestra_domain       = local.kestra_domain
+  kestra_alb_dns_name = module.thinkwork.kestra_alb_dns_name != null ? module.thinkwork.kestra_alb_dns_name : ""
+}
+
+################################################################################
+# SES Inbound DNS Delegation
+#
+# The ses-email module keeps the legacy Route53 hosted zone for
+# var.ses_inbound_domain (e.g. agents.thinkwork.ai) and creates one Route53
+# hosted zone for each tenant subdomain (e.g. dev.thinkwork.ai). For those
+# subzones to resolve, the parent zone (thinkwork.ai at Cloudflare) must carry
+# NS records pointing each subdomain at its 4 AWS name servers. New Route53
+# zones always return exactly 4 name servers, so we can hardcode range(4)
+# without hitting "for_each value is not known" at plan time.
+#
+# Without this delegation, terraform creates the Route53 zones and the MX/DKIM
+# records inside them, but the outside world asks Cloudflare for
+# <tenant>.thinkwork.ai and gets NXDOMAIN because Cloudflare doesn't know to
+# delegate.
+################################################################################
+
+resource "cloudflare_record" "tenant_email_ns" {
+  for_each = var.ses_parent_domain != "" && var.cloudflare_zone_id != "" ? {
+    for pair in setproduct(sort(tolist(var.tenant_slugs)), range(4)) : "${pair[0]}-${pair[1]}" => {
+      slug  = pair[0]
+      index = pair[1]
+    }
+  } : {}
+
+  zone_id = var.cloudflare_zone_id
+  name    = "${each.value.slug}.${var.ses_parent_domain}"
+  content = module.thinkwork.ses_tenant_name_servers[each.value.slug][each.value.index]
+  type    = "NS"
+  ttl     = 300
+  proxied = false
+}
+
+resource "cloudflare_record" "agents_ns" {
+  count = var.ses_inbound_domain != "" && var.cloudflare_zone_id != "" ? 4 : 0
+
+  zone_id = var.cloudflare_zone_id
+  name    = var.ses_inbound_domain
+  content = module.thinkwork.ses_inbound_name_servers[count.index]
+  type    = "NS"
+  ttl     = 300
+  proxied = false
+}
+
+################################################################################
+# Outputs
+################################################################################
+
+output "api_endpoint" {
+  description = "API Gateway endpoint URL"
+  value       = module.thinkwork.api_endpoint
+}
+
+output "lambda_artifact_mode" {
+  description = "Resolved Lambda artifact source mode: local, s3, or placeholder."
+  value       = module.thinkwork.lambda_artifact_mode
+}
+
+output "api_domain" {
+  description = "Custom domain for the HTTP API (e.g. api.thinkwork.ai). Empty string when www_domain/cloudflare_zone_id aren't configured. Read by scripts/build-www.sh to set PUBLIC_API_URL at build time."
+  value       = local.www_dns_enabled ? local.api_domain : ""
+}
+
+output "appsync_api_url" {
+  description = "AppSync GraphQL URL"
+  value       = module.thinkwork.appsync_api_url
+}
+
+output "appsync_realtime_url" {
+  description = "AppSync realtime WebSocket URL (for frontend subscription clients)"
+  value       = module.thinkwork.appsync_realtime_url
+}
+
+output "appsync_api_key" {
+  description = "AppSync API key"
+  value       = module.thinkwork.appsync_api_key
+  sensitive   = true
+}
+
+output "mapbox_public_token" {
+  description = "Mapbox public token used by apps/web MapView. Read by scripts/build-web.sh to inline VITE_MAPBOX_PUBLIC_TOKEN at build time; empty string lets MapView fall back to OpenStreetMap tiles."
+  value       = module.thinkwork.mapbox_public_token
+  sensitive   = true
+}
+
+output "auth_domain" {
+  description = "Cognito hosted UI domain"
+  value       = module.thinkwork.auth_domain
+}
+
+output "user_pool_id" {
+  description = "Cognito user pool ID"
+  value       = module.thinkwork.user_pool_id
+}
+
+output "admin_client_id" {
+  description = "Cognito app client ID for web admin"
+  value       = module.thinkwork.admin_client_id
+}
+
+output "mobile_client_id" {
+  description = "Cognito app client ID for mobile"
+  value       = module.thinkwork.mobile_client_id
+}
+
+output "ecr_repository_url" {
+  description = "ECR repository URL for the AgentCore container"
+  value       = module.thinkwork.ecr_repository_url
+}
+
+output "bucket_name" {
+  description = "Primary S3 bucket"
+  value       = module.thinkwork.bucket_name
+}
+
+output "db_cluster_endpoint" {
+  description = "Aurora cluster endpoint"
+  value       = module.thinkwork.db_cluster_endpoint
+}
+
+output "db_secret_arn" {
+  description = "Secrets Manager ARN for database credentials"
+  value       = module.thinkwork.db_secret_arn
+}
+
+output "database_name" {
+  description = "Database name"
+  value       = module.thinkwork.database_name
+}
+
+output "hindsight_enabled" {
+  description = "Whether the Hindsight add-on is enabled"
+  value       = module.thinkwork.hindsight_enabled
+}
+
+output "hindsight_endpoint" {
+  description = "Hindsight API endpoint (null when enable_hindsight = false)"
+  value       = module.thinkwork.hindsight_endpoint
+}
+
+output "cognee_enabled" {
+  description = "Whether the Cognee ontology/KG add-on is enabled"
+  value       = module.thinkwork.cognee_enabled
+}
+
+output "cognee_endpoint" {
+  description = "Internal Cognee API endpoint (null when enable_cognee = false)"
+  value       = module.thinkwork.cognee_endpoint
+}
+
+output "cognee_log_group_name" {
+  description = "CloudWatch log group for Cognee (null when enable_cognee = false)"
+  value       = module.thinkwork.cognee_log_group_name
+}
+
+output "twenty_provisioned" {
+  description = "Whether the Twenty CRM retained managed-app substrate is provisioned"
+  value       = module.thinkwork.twenty_provisioned
+}
+
+output "twenty_runtime_enabled" {
+  description = "Whether the Twenty CRM server/worker runtime is enabled"
+  value       = module.thinkwork.twenty_runtime_enabled
+}
+
+output "twenty_url" {
+  description = "Public Twenty CRM URL (null when twenty_provisioned = false)"
+  value       = module.thinkwork.twenty_url
+}
+
+output "twenty_cluster_arn" {
+  description = "ECS cluster ARN for Twenty CRM (null when twenty_provisioned = false)"
+  value       = module.thinkwork.twenty_cluster_arn
+}
+
+output "twenty_server_service_name" {
+  description = "ECS service name for the Twenty server (null when twenty_provisioned = false)"
+  value       = module.thinkwork.twenty_server_service_name
+}
+
+output "twenty_worker_service_name" {
+  description = "ECS service name for the Twenty worker (null when twenty_provisioned = false)"
+  value       = module.thinkwork.twenty_worker_service_name
+}
+
+output "twenty_server_log_group_name" {
+  description = "CloudWatch log group for the Twenty server (null when twenty_provisioned = false)"
+  value       = module.thinkwork.twenty_server_log_group_name
+}
+
+output "twenty_worker_log_group_name" {
+  description = "CloudWatch log group for the Twenty worker (null when twenty_provisioned = false)"
+  value       = module.thinkwork.twenty_worker_log_group_name
+}
+
+output "twenty_cache_endpoint" {
+  description = "ElastiCache primary endpoint for Twenty CRM (null when twenty_provisioned = false)"
+  value       = module.thinkwork.twenty_cache_endpoint
+}
+
+output "kestra_provisioned" {
+  description = "Whether the Kestra retained managed-app substrate is provisioned"
+  value       = module.thinkwork.kestra_provisioned
+}
+
+output "kestra_runtime_enabled" {
+  description = "Whether the Kestra runtime is enabled"
+  value       = module.thinkwork.kestra_runtime_enabled
+}
+
+output "kestra_url" {
+  description = "Public Kestra URL (null when kestra_provisioned = false)"
+  value       = module.thinkwork.kestra_url
+}
+
+output "kestra_cluster_arn" {
+  description = "ECS cluster ARN for Kestra (null when kestra_provisioned = false)"
+  value       = module.thinkwork.kestra_cluster_arn
+}
+
+output "kestra_service_name" {
+  description = "ECS service name for Kestra (null when kestra_provisioned = false)"
+  value       = module.thinkwork.kestra_service_name
+}
+
+output "kestra_log_group_name" {
+  description = "CloudWatch log group for Kestra (null when kestra_provisioned = false)"
+  value       = module.thinkwork.kestra_log_group_name
+}
+
+output "kestra_storage_bucket_name" {
+  description = "S3 bucket name backing Kestra internal storage (null when kestra_provisioned = false)"
+  value       = module.thinkwork.kestra_storage_bucket_name
+}
+
+output "agentcore_memory_id" {
+  description = "AgentCore Memory resource ID used for automatic retention"
+  value       = module.thinkwork.agentcore_memory_id
+}
+
+output "admin_url" {
+  description = "Deprecated compatibility alias for app_url"
+  value       = local.www_dns_enabled ? "https://${local.app_domain}" : "https://${module.thinkwork.app_distribution_domain}"
+}
+
+output "app_url" {
+  description = "End-user app URL"
+  value       = local.www_dns_enabled ? "https://${local.app_domain}" : "https://${module.thinkwork.app_distribution_domain}"
+}
+
+output "app_distribution_id" {
+  description = "CloudFront distribution ID for app (for cache invalidation)"
+  value       = module.thinkwork.app_distribution_id
+}
+
+output "app_bucket_name" {
+  description = "S3 bucket for app assets"
+  value       = module.thinkwork.app_bucket_name
+}
+
+output "computer_url" {
+  description = "Deprecated alias for app_url"
+  value       = local.www_dns_enabled ? "https://${local.app_domain}" : "https://${module.thinkwork.app_distribution_domain}"
+}
+
+output "computer_distribution_id" {
+  description = "Deprecated alias for app_distribution_id"
+  value       = module.thinkwork.computer_distribution_id
+}
+
+output "computer_bucket_name" {
+  description = "Deprecated alias for app_bucket_name"
+  value       = module.thinkwork.computer_bucket_name
+}
+
+output "computer_sandbox_distribution_id" {
+  description = "CloudFront distribution ID for the Computer iframe sandbox (for cache invalidation)"
+  value       = module.thinkwork.computer_sandbox_distribution_id
+}
+
+output "computer_sandbox_bucket_name" {
+  description = "S3 bucket for the Computer iframe sandbox shell assets"
+  value       = module.thinkwork.computer_sandbox_bucket_name
+}
+
+output "computer_sandbox_url" {
+  description = "Computer iframe sandbox URL"
+  value       = module.thinkwork.computer_sandbox_url
+}
+
+output "computer_sandbox_allowed_parent_origins" {
+  description = "Trusted parent origins for the Computer iframe sandbox"
+  value       = module.thinkwork.computer_sandbox_allowed_parent_origins
+}
+
+output "docs_url" {
+  description = "Docs site URL"
+  value       = local.www_dns_enabled ? "https://${local.docs_domain}" : "https://${module.thinkwork.docs_distribution_domain}"
+}
+
+output "docs_distribution_id" {
+  description = "CloudFront distribution ID for docs (for cache invalidation)"
+  value       = module.thinkwork.docs_distribution_id
+}
+
+output "docs_bucket_name" {
+  description = "S3 bucket for docs site assets"
+  value       = module.thinkwork.docs_bucket_name
+}
+
+output "www_url" {
+  description = "Public website URL"
+  value       = var.www_domain != "" ? "https://${var.www_domain}" : "https://${module.thinkwork.www_distribution_domain}"
+}
+
+output "www_distribution_id" {
+  description = "CloudFront distribution ID for the public website (for cache invalidation)"
+  value       = module.thinkwork.www_distribution_id
+}
+
+output "www_distribution_domain" {
+  description = "CloudFront distribution domain for the public website"
+  value       = module.thinkwork.www_distribution_domain
+}
+
+output "www_bucket_name" {
+  description = "S3 bucket for public website assets"
+  value       = module.thinkwork.www_bucket_name
+}
+
+output "ses_inbound_zone_ids" {
+  description = "Route53 hosted zone IDs for tenant email subdomains, keyed by tenant slug"
+  value       = module.thinkwork.ses_inbound_zone_ids
+}
+
+output "ses_inbound_zone_id" {
+  description = "Route53 hosted zone ID for the legacy email subdomain (null when ses_inbound_domain is not set)"
+  value       = module.thinkwork.ses_inbound_zone_id
+}
+
+output "ses_tenant_name_servers" {
+  description = "Name servers for delegated tenant email subzones, keyed by tenant slug. Published to Cloudflare when cloudflare_zone_id is set."
+  value       = module.thinkwork.ses_tenant_name_servers
+}
+
+output "ses_inbound_name_servers" {
+  description = "Name servers for the legacy delegated email subzone."
+  value       = module.thinkwork.ses_inbound_name_servers
+}
+
+output "ses_inbound_mx_target" {
+  description = "MX target host for tenant email subdomains. Already written into each subzone by Terraform — informational."
+  value       = module.thinkwork.ses_inbound_mx_target
+}
+
+# MCP custom domain — consumed by `pnpm cf:sync-mcp`.
+output "mcp_custom_domain" {
+  description = "Configured MCP custom domain (e.g., mcp.thinkwork.ai), or empty when disabled."
+  value       = module.thinkwork.mcp_custom_domain
+}
+
+output "mcp_custom_domain_cert_arn" {
+  description = "ACM cert ARN for the MCP custom domain. Pass to `pnpm cf:sync-mcp --cert-arn` in direct-args mode."
+  value       = module.thinkwork.mcp_custom_domain_cert_arn
+}
+
+output "mcp_custom_domain_validation" {
+  description = "DNS validation records to add to Cloudflare for ACM to issue the cert. Each record: { name, type, value }."
+  value       = module.thinkwork.mcp_custom_domain_validation
+}
+
+output "mcp_custom_domain_target" {
+  description = "Regional target for the final mcp CNAME — only populated on the second apply after mcp_custom_domain_ready=true. { target_domain_name, hosted_zone_id } or null."
+  value       = module.thinkwork.mcp_custom_domain_target
+}

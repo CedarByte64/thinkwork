@@ -1,0 +1,51 @@
+{
+  "name": "thinkwork",
+  "version": "0.0.0",
+  "private": true,
+  "description": "The open Agent Harness for Business — production-grade AI work, on the AWS account you own",
+  "license": "Apache-2.0",
+  "homepage": "https://thinkwork.ai",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thinkwork-ai/thinkwork.git"
+  },
+  "bugs": {
+    "url": "https://github.com/thinkwork-ai/thinkwork/issues"
+  },
+  "author": "thinkwork-ai",
+  "engines": {
+    "node": ">=22",
+    "pnpm": ">=9"
+  },
+  "packageManager": "pnpm@9.12.0",
+  "scripts": {
+    "build": "pnpm -r --if-present build",
+    "lint": "pnpm -r --if-present lint",
+    "lint:agentcore-iam": "node scripts/lint-agentcore-iam.mjs",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "pnpm -r --if-present test && pnpm test:release",
+    "test:release": "tsx --test scripts/release/__tests__/*.test.ts",
+    "format": "prettier --write \"**/*.{ts,tsx,js,jsx,json,md,yml,yaml}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,jsx,json,md,yml,yaml}\"",
+    "schema:build": "bash scripts/schema-build.sh",
+    "build:lambdas": "bash scripts/build-lambdas.sh",
+    "db:push": "bash scripts/db-push.sh",
+    "db:migrate-manual": "bash scripts/db-migrate-manual.sh",
+    "thinkwork:migrate-folder-canon": "pnpm --dir apps/cli dev migrate-folder-canon",
+    "thinkwork:cleanup-space-hindsight-banks": "pnpm --dir apps/cli dev cleanup-space-hindsight-banks",
+    "artifact-payloads:backfill": "tsx scripts/backfill-artifact-payloads-to-s3.ts",
+    "cf:sync-mcp": "tsx scripts/cloudflare-sync-mcp.ts"
+  },
+  "devDependencies": {
+    "@aws-sdk/client-cognito-identity-provider": "^3.1028.0",
+    "@aws-sdk/client-rds-data": "^3.917.0",
+    "@aws-sdk/client-s3": "^3.1028.0",
+    "esbuild": "^0.28.0",
+    "tsx": "^4.21.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "@smithy/types": "4.14.0"
+    }
+  }
+}

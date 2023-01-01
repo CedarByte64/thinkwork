@@ -1,0 +1,1226 @@
+/**
+ * Unit tests for resolveAgentRuntimeConfig (packages/api/src/lib/resolve-agent-runtime-config.ts).
+ *
+ * Exercises the DB-boundary contract without hitting a real database.
+ * The drizzle chain is mocked via `vi.mock("@thinkwork/database-pg")` with
+ * a scriptable queue — each test stages the rows each `select().from(...)`
+ * call will receive in order.
+ *
+ * Plan: docs/plans/2026-04-24-008-feat-skill-run-dispatcher-plan.md §U1.
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const {
+  rowsQueue,
+  whereCalls,
+  mockBuildSkillEnvOverrides,
+  mockLoadTenantBuiltinTools,
+  mockLoadTenantWebExtractConfig,
+  mockBuildMcpConfigs,
+  mockListTenantModelCatalogByIds,
+  mockS3Send,
+} = vi.hoisted(() => ({
+  rowsQueue: [] as unknown[][],
+  whereCalls: [] as unknown[],
+  mockBuildSkillEnvOverrides: vi.fn(),
+  mockLoadTenantBuiltinTools: vi.fn(),
+  mockLoadTenantWebExtractConfig: vi.fn(),
+  mockBuildMcpConfigs: vi.fn(),
+  mockListTenantModelCatalogByIds: vi.fn(),
+  mockS3Send: vi.fn(),
+}));
+
+function takeRows(): unknown[] {
+  const next = rowsQueue.shift();
+  if (next === undefined) return [];
+  return next;
+}
+
+function rowsResult() {
+  return {
+    then: (fn: (rows: unknown[]) => unknown) => Promise.resolve(fn(takeRows())),
+    limit: () => rowsResult(),
+  };
+}
+
+vi.mock("@thinkwork/database-pg", () => ({
+  getDb: () => ({
+    select: () => ({
+      from: () => ({
+        where: (pred: unknown) => ({
+          __capture: whereCalls.push(pred),
+          ...rowsResult(),
+          leftJoin: () => ({
+            where: () => rowsResult(),
+          }),
+          innerJoin: () => ({
+            where: () => rowsResult(),
+          }),
+          // Allow direct-await forms too (for chained calls that don't use .then).
+        }),
+        innerJoin: () => ({
+          where: () => rowsResult(),
+        }),
+        leftJoin: () => ({
+          where: () => rowsResult(),
+        }),
+      }),
+    }),
+  }),
+}));
+
+vi.mock("@thinkwork/database-pg/schema", () => ({
+  agents: {
+    id: "agents.id",
+    tenant_id: "agents.tenant_id",
+    runtime: "agents.runtime",
+    system_prompt: "agents.system_prompt",
+    model: "agents.model",
+    guardrail_id: "agents.guardrail_id",
+    budget_monthly_cents: "agents.budget_monthly_cents",
+    budget_paused: "agents.budget_paused",
+    blocked_tools: "agents.blocked_tools",
+    sandbox: "agents.sandbox",
+    browser: "agents.browser",
+    web_search: "agents.web_search",
+    web_extract: "agents.web_extract",
+    send_email: "agents.send_email",
+    context_engine: "agents.context_engine",
+  },
+  agentCapabilities: {
+    agent_id: "agentCapabilities.agent_id",
+    tenant_id: "agentCapabilities.tenant_id",
+    capability: "agentCapabilities.capability",
+    enabled: "agentCapabilities.enabled",
+    config: "agentCapabilities.config",
+  },
+  agentTemplates: {
+    id: "agentTemplates.id",
+    runtime: "agentTemplates.runtime",
+    web_search: "agentTemplates.web_search",
+    send_email: "agentTemplates.send_email",
+    context_engine: "agentTemplates.context_engine",
+  },
+  agentSkills: {
+    agent_id: "agentSkills.agent_id",
+    skill_id: "agentSkills.skill_id",
+    config: "agentSkills.config",
+  },
+  tenants: { id: "tenants.id" },
+  tenantContextProviderSettings: {
+    tenant_id: "tenantContextProviderSettings.tenant_id",
+    provider_id: "tenantContextProviderSettings.provider_id",
+    family: "tenantContextProviderSettings.family",
+    enabled: "tenantContextProviderSettings.enabled",
+    default_enabled: "tenantContextProviderSettings.default_enabled",
+    config: "tenantContextProviderSettings.config",
+    last_tested_at: "tenantContextProviderSettings.last_tested_at",
+    last_test_state: "tenantContextProviderSettings.last_test_state",
+    last_test_latency_ms: "tenantContextProviderSettings.last_test_latency_ms",
+    last_test_error: "tenantContextProviderSettings.last_test_error",
+  },
+  users: { id: "users.id", tenant_id: "users.tenant_id" },
+  agentKnowledgeBases: {
+    agent_id: "agentKnowledgeBases.agent_id",
+    enabled: "agentKnowledgeBases.enabled",
+    knowledge_base_id: "agentKnowledgeBases.knowledge_base_id",
+  },
+  knowledgeBases: { id: "knowledgeBases.id" },
+  guardrails: {
+    id: "guardrails.id",
+    tenant_id: "guardrails.tenant_id",
+    is_default: "guardrails.is_default",
+  },
+  spaces: {
+    id: "spaces.id",
+    tenant_id: "spaces.tenant_id",
+    model_override: "spaces.model_override",
+    guardrail_id_override: "spaces.guardrail_id_override",
+    budget_monthly_cents_override: "spaces.budget_monthly_cents_override",
+    budget_paused_override: "spaces.budget_paused_override",
+    sandbox_override: "spaces.sandbox_override",
+  },
+  agentProfiles: {
+    id: "agentProfiles.id",
+    tenant_id: "agentProfiles.tenant_id",
+    slug: "agentProfiles.slug",
+    name: "agentProfiles.name",
+    description: "agentProfiles.description",
+    routing_guidance: "agentProfiles.routing_guidance",
+    instructions: "agentProfiles.instructions",
+    model_id: "agentProfiles.model_id",
+    enabled: "agentProfiles.enabled",
+    built_in_key: "agentProfiles.built_in_key",
+    tool_policy: "agentProfiles.tool_policy",
+    skill_policy: "agentProfiles.skill_policy",
+    execution_controls: "agentProfiles.execution_controls",
+  },
+  agentProfileSpaceAssignments: {
+    profile_id: "agentProfileSpaceAssignments.profile_id",
+    tenant_id: "agentProfileSpaceAssignments.tenant_id",
+    space_id: "agentProfileSpaceAssignments.space_id",
+  },
+  modelCatalog: {
+    model_id: "modelCatalog.model_id",
+    is_available: "modelCatalog.is_available",
+  },
+  userModelApprovals: {
+    tenant_id: "userModelApprovals.tenant_id",
+    user_id: "userModelApprovals.user_id",
+    model_id: "userModelApprovals.model_id",
+  },
+  tenantMcpServers: {
+    id: "tenantMcpServers.id",
+    tenant_id: "tenantMcpServers.tenant_id",
+    slug: "tenantMcpServers.slug",
+    name: "tenantMcpServers.name",
+    tools: "tenantMcpServers.tools",
+    status: "tenantMcpServers.status",
+    enabled: "tenantMcpServers.enabled",
+  },
+}));
+
+vi.mock("@aws-sdk/client-s3", () => ({
+  S3Client: class {
+    send = mockS3Send;
+  },
+  ListObjectsV2Command: class {
+    constructor(public readonly input: unknown) {}
+  },
+  GetObjectCommand: class {
+    constructor(public readonly input: unknown) {}
+  },
+}));
+
+vi.mock("drizzle-orm", () => ({
+  // Return tagged objects so the test can inspect which column/value
+  // pairs were passed into each `.where(...)` — required to verify the
+  // tenant predicate is applied on users lookups.
+  eq: (col: unknown, val: unknown) => ({ op: "eq", col, val }),
+  and: (...preds: unknown[]) => ({ op: "and", preds }),
+}));
+
+vi.mock("../oauth-token.js", () => ({
+  buildSkillEnvOverrides: mockBuildSkillEnvOverrides,
+}));
+
+vi.mock("../mcp-configs.js", () => ({
+  buildMcpConfigs: mockBuildMcpConfigs,
+}));
+
+vi.mock("../model-catalog/tenant-catalog.js", () => ({
+  listTenantModelCatalogByIds: mockListTenantModelCatalogByIds,
+}));
+
+vi.mock("../../handlers/skills.js", () => ({
+  loadTenantBuiltinTools: mockLoadTenantBuiltinTools,
+}));
+
+vi.mock("../builtin-tools/web-extract.js", () => ({
+  loadTenantWebExtractConfig: mockLoadTenantWebExtractConfig,
+}));
+
+import {
+  AgentNotFoundError,
+  resolveAgentRuntimeConfig,
+} from "../resolve-agent-runtime-config.js";
+
+const TENANT_ID = "11111111-1111-1111-1111-111111111111";
+const AGENT_ID = "22222222-2222-2222-2222-222222222222";
+const TEMPLATE_ID = "33333333-3333-3333-3333-333333333333";
+const USER_ID = "44444444-4444-4444-4444-444444444444";
+const PROFILE_MODEL_ID = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
+
+function stageAgentRow(overrides?: Record<string, unknown>) {
+  rowsQueue.push([
+    {
+      id: AGENT_ID,
+      name: "Ada",
+      slug: "ada",
+      system_prompt: "You are Ada.",
+      human_pair_id: null,
+      template_id: TEMPLATE_ID,
+      runtime: "strands",
+      model: "us.anthropic.claude-sonnet-4-6",
+      guardrail_id: null,
+      budget_monthly_cents: 10_000,
+      budget_paused: false,
+      blocked_tools: null,
+      sandbox: null,
+      browser: null,
+      web_search: { enabled: true },
+      web_extract: null,
+      send_email: { enabled: true },
+      context_engine: { enabled: true },
+      ...overrides,
+    },
+  ]);
+}
+
+function stageTemplateRow(overrides?: Record<string, unknown>) {
+  const stagedAgent = rowsQueue[rowsQueue.length - 1]?.[0] as
+    | Record<string, unknown>
+    | undefined;
+  if (!stagedAgent) return;
+  const { runtime: _runtime, ...agentOverrides } = overrides ?? {};
+  Object.assign(stagedAgent, agentOverrides);
+}
+
+function stageTenantSlug(slug = "acme") {
+  rowsQueue.push([{ slug }]);
+}
+
+function stageProfileRows(rows: Array<Record<string, unknown>>) {
+  rowsQueue.push(rows);
+  if (rows.length === 0) return;
+  mockListTenantModelCatalogByIds.mockResolvedValueOnce([
+    { modelId: PROFILE_MODEL_ID },
+  ]);
+}
+
+beforeEach(() => {
+  rowsQueue.length = 0;
+  whereCalls.length = 0;
+  vi.clearAllMocks();
+  vi.stubEnv("WORKSPACE_BUCKET", "");
+  mockBuildSkillEnvOverrides.mockResolvedValue(null);
+  mockLoadTenantBuiltinTools.mockResolvedValue([]);
+  mockLoadTenantWebExtractConfig.mockResolvedValue(null);
+  mockBuildMcpConfigs.mockResolvedValue([]);
+  mockListTenantModelCatalogByIds.mockResolvedValue([]);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+function collectEqPairs(pred: unknown): Array<{ col: unknown; val: unknown }> {
+  const out: Array<{ col: unknown; val: unknown }> = [];
+  function walk(p: unknown) {
+    if (!p || typeof p !== "object") return;
+    const anyP = p as {
+      op?: string;
+      col?: unknown;
+      val?: unknown;
+      preds?: unknown[];
+    };
+    if (anyP.op === "eq") out.push({ col: anyP.col, val: anyP.val });
+    if (anyP.op === "and" && Array.isArray(anyP.preds))
+      anyP.preds.forEach(walk);
+  }
+  walk(pred);
+  return out;
+}
+
+describe("resolveAgentRuntimeConfig", () => {
+  it("throws AgentNotFoundError when the agent lookup returns no rows", async () => {
+    rowsQueue.push([]); // empty agents lookup
+    await expect(
+      resolveAgentRuntimeConfig({ tenantId: TENANT_ID, agentId: AGENT_ID }),
+    ).rejects.toBeInstanceOf(AgentNotFoundError);
+  });
+
+  it("does not require a Template row when the Agent owns runtime fields", async () => {
+    stageAgentRow({ template_id: null });
+    stageTenantSlug("acme");
+    rowsQueue.push([]); // default guardrail lookup
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([]); // agent_skills metadata overlay
+
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+
+    expect(cfg.templateId).toBeNull();
+    expect(cfg.templateModel).toBe("us.anthropic.claude-sonnet-4-6");
+  });
+
+  it("returns the expected shape on the happy path with no skills/KBs/MCPs", async () => {
+    stageAgentRow();
+    stageTemplateRow();
+    stageTenantSlug("acme");
+    rowsQueue.push([]); // default guardrail lookup (tenant_id + is_default=true)
+    rowsQueue.push([]); // kbs
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.tenantId).toBe(TENANT_ID);
+    expect(cfg.agentId).toBe(AGENT_ID);
+    expect(cfg.tenantSlug).toBe("acme");
+    expect(cfg.agentName).toBe("Ada");
+    expect(cfg.agentSystemPrompt).toBe("You are Ada.");
+    expect(cfg.runtimeType).toBe("pi");
+    expect(cfg.templateModel).toBe("us.anthropic.claude-sonnet-4-6");
+    expect(cfg.guardrailId).toBeNull();
+    expect(cfg.guardrailConfig).toBeUndefined();
+    expect(cfg.browserAutomationEnabled).toBe(false);
+    expect(cfg.contextEngineEnabled).toBe(true);
+    expect(cfg.contextEngineConfig).toEqual({ enabled: true });
+    expect(cfg.knowledgeBasesConfig).toBeUndefined();
+    expect(cfg.mcpConfigs).toEqual([]);
+    // Default script skills stay present; send_email is injected as a direct tool.
+    const slugs = cfg.skillsConfig.map((s) => s.skillId);
+    expect(slugs).not.toContain("agent-email-send");
+    expect(slugs).toContain("agent-thread-management");
+    expect(slugs).toContain("artifacts");
+    expect(slugs).toContain("workspace-memory");
+    expect(cfg.sendEmailConfig).toMatchObject({
+      agentId: AGENT_ID,
+      tenantId: TENANT_ID,
+    });
+    expect(cfg.sendEmailConfig).not.toHaveProperty("agentEmailAddress");
+  });
+
+  it("registers workspace skills from the workspace tree", async () => {
+    vi.stubEnv("WORKSPACE_BUCKET", "workspace-bucket");
+    mockS3Send.mockImplementation(async (command: { input?: any }) => {
+      if (command.input?.Prefix) {
+        return {
+          Contents: [
+            {
+              Key: "tenants/acme/agents/ada/workspace/skills/approve-receipt/SKILL.md",
+            },
+            {
+              Key: "tenants/acme/agents/ada/workspace/workspaces/finance/skills/tag-vendor/SKILL.md",
+            },
+            {
+              Key: "tenants/acme/agents/ada/workspace/skills/web-search/SKILL.md",
+            },
+          ],
+        };
+      }
+      const key = String(command.input?.Key ?? "");
+      return {
+        Body: {
+          transformToString: async () =>
+            key.includes("tag-vendor")
+              ? "---\ndisplay_name: Tag Vendor\ndescription: Classify vendors\n---\n"
+              : "---\ndisplay_name: Approve Receipt\n---\n",
+        },
+      };
+    });
+    stageAgentRow();
+    stageTenantSlug("acme");
+    rowsQueue.push([]); // default guardrail lookup
+    rowsQueue.push([]); // agent_skills metadata overlay
+    rowsQueue.push([]); // kbs
+
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+
+    expect(cfg.skillsConfig).toEqual(
+      expect.arrayContaining([
+        {
+          skillId: "approve-receipt",
+          s3Key: "tenants/acme/agents/ada/workspace/skills/approve-receipt",
+        },
+        {
+          skillId: "tag-vendor",
+          s3Key:
+            "tenants/acme/agents/ada/workspace/workspaces/finance/skills/tag-vendor",
+        },
+      ]),
+    );
+    expect(
+      cfg.skillsConfig.some((skill) => skill.skillId === "web-search"),
+    ).toBe(false);
+  });
+
+  it("overlays agent_skills metadata onto workspace tree skills without making the table the source of truth", async () => {
+    vi.stubEnv("WORKSPACE_BUCKET", "workspace-bucket");
+    mockS3Send.mockImplementation(async (command: { input?: any }) => {
+      if (command.input?.Prefix) {
+        return {
+          Contents: [
+            {
+              Key: "tenants/acme/agents/ada/workspace/skills/github-issues/SKILL.md",
+            },
+          ],
+        };
+      }
+      return {
+        Body: {
+          transformToString: async () => "---\nname: GitHub Issues\n---\n",
+        },
+      };
+    });
+    mockBuildSkillEnvOverrides.mockResolvedValueOnce({ GITHUB_TOKEN: "token" });
+    stageAgentRow();
+    stageTenantSlug("acme");
+    rowsQueue.push([]); // default guardrail lookup
+    rowsQueue.push([
+      {
+        skill_id: "github-issues",
+        config: {
+          secretRef: "secret/github",
+          mcpServer: "github",
+          oauthConnectionId: "conn-1",
+        },
+      },
+      {
+        skill_id: "not-in-workspace",
+        config: { secretRef: "secret/ignored" },
+      },
+    ]); // agent_skills metadata overlay
+    rowsQueue.push([]); // kbs
+
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+
+    const githubSkill = cfg.skillsConfig.find(
+      (skill) => skill.skillId === "github-issues",
+    );
+    expect(githubSkill).toMatchObject({
+      skillId: "github-issues",
+      s3Key: "tenants/acme/agents/ada/workspace/skills/github-issues",
+      secretRef: "secret/github",
+      mcpServer: "github",
+      envOverrides: { GITHUB_TOKEN: "token" },
+    });
+    expect(
+      cfg.skillsConfig.some((skill) => skill.skillId === "not-in-workspace"),
+    ).toBe(false);
+  });
+
+  it("uses the agent runtime selector when present", async () => {
+    stageAgentRow({ runtime: "pi" });
+    stageTemplateRow({ runtime: "strands" });
+    stageTenantSlug("acme");
+    rowsQueue.push([]); // default guardrail lookup
+    rowsQueue.push([]); // kbs
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.runtimeType).toBe("pi");
+  });
+
+  it("uses pi when the Agent runtime selector is missing", async () => {
+    stageAgentRow({ runtime: null });
+    stageTemplateRow({ runtime: "pi" });
+    stageTenantSlug("acme");
+    rowsQueue.push([]); // default guardrail lookup
+    rowsQueue.push([]); // kbs
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.runtimeType).toBe("pi");
+  });
+
+  it("defaults unknown runtime values to pi", async () => {
+    stageAgentRow({ runtime: "unknown" });
+    stageTemplateRow({ runtime: "pi" });
+    stageTenantSlug("acme");
+    rowsQueue.push([]); // default guardrail lookup
+    rowsQueue.push([]); // kbs
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.runtimeType).toBe("pi");
+  });
+
+  it("honors the template blocked_tools filter", async () => {
+    stageAgentRow();
+    stageTemplateRow({ blocked_tools: ["artifacts", "workspace-memory"] });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    const slugs = cfg.skillsConfig.map((s) => s.skillId);
+    expect(slugs).not.toContain("artifacts");
+    expect(slugs).not.toContain("workspace-memory");
+    // non-blocked defaults stay
+    expect(slugs).toContain("agent-thread-management");
+  });
+
+  it("enables Browser Automation from template browser config", async () => {
+    stageAgentRow();
+    stageTemplateRow({ browser: { enabled: true } });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.browserAutomationEnabled).toBe(true);
+  });
+
+  it("lets an agent capability row enable Browser Automation when the template is off", async () => {
+    stageAgentRow();
+    stageTemplateRow({ browser: null });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([{ capability: "browser_automation", enabled: true }]); // agent_capabilities
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.browserAutomationEnabled).toBe(true);
+  });
+
+  it("lets an agent capability row disable template Browser Automation", async () => {
+    stageAgentRow();
+    stageTemplateRow({ browser: { enabled: true } });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([{ capability: "browser_automation", enabled: false }]); // agent_capabilities
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.browserAutomationEnabled).toBe(false);
+  });
+
+  it("keeps Browser Automation disabled when template blocked_tools includes the slug", async () => {
+    stageAgentRow();
+    stageTemplateRow({
+      browser: { enabled: true },
+      blocked_tools: ["browser_automation"],
+    });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([{ capability: "browser_automation", enabled: true }]); // agent_capabilities
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.browserAutomationEnabled).toBe(false);
+  });
+
+  it("does not inject send_email when the template Send Email opt-in is null", async () => {
+    stageAgentRow();
+    stageTemplateRow({ send_email: null });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.sendEmailConfig).toBeUndefined();
+  });
+
+  it("does not register Context Engine when the template opt-in is null", async () => {
+    stageAgentRow();
+    stageTemplateRow({ context_engine: null });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.contextEngineEnabled).toBe(false);
+    expect(cfg.contextEngineConfig).toBeUndefined();
+  });
+
+  it("returns template Context Engine adapter configuration", async () => {
+    stageAgentRow();
+    stageTemplateRow({
+      context_engine: {
+        enabled: true,
+        providers: { ids: ["memory", "wiki"] },
+        providerOptions: { memory: { queryMode: "reflect" } },
+      },
+    });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([]); // agent_capabilities
+    rowsQueue.push([]); // tenant context provider settings
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.contextEngineConfig).toEqual({
+      enabled: true,
+      providers: { ids: ["memory", "wiki"] },
+      providerOptions: { memory: { queryMode: "reflect" } },
+    });
+  });
+
+  it("removes tenant-disabled Context Engine adapters from runtime overrides", async () => {
+    stageAgentRow();
+    stageTemplateRow({
+      context_engine: {
+        enabled: true,
+        providers: { ids: ["memory", "wiki"] },
+        providerOptions: { memory: { queryMode: "reflect" } },
+      },
+    });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([]); // agent_capabilities
+    rowsQueue.push([
+      {
+        providerId: "memory",
+        family: "memory",
+        enabled: false,
+        defaultEnabled: false,
+        config: {},
+      },
+    ]); // tenant context provider settings
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.contextEngineConfig).toEqual({
+      enabled: true,
+      providers: { ids: ["wiki"] },
+    });
+  });
+
+  it("does not register Context Engine when blocked_tools includes query_context", async () => {
+    stageAgentRow();
+    stageTemplateRow({
+      context_engine: { enabled: true },
+      blocked_tools: ["query_context"],
+    });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.contextEngineEnabled).toBe(false);
+  });
+
+  it("falls back to the tenant default guardrail when the template has none", async () => {
+    stageAgentRow();
+    stageTemplateRow({ guardrail_id: null });
+    stageTenantSlug();
+    rowsQueue.push([
+      {
+        id: "guard-id",
+        bedrock_guardrail_id: "bg-123",
+        bedrock_version: "1",
+      },
+    ]); // tenant-default guardrail row
+    rowsQueue.push([]); // kbs
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.guardrailId).toBe("guard-id");
+    expect(cfg.guardrailConfig).toEqual({
+      guardrailIdentifier: "bg-123",
+      guardrailVersion: "1",
+    });
+  });
+
+  it("scopes the currentUserId email lookup to the calling tenant (P0-B)", async () => {
+    // Regression: the service-auth REST endpoint accepts currentUserId
+    // as a query param. Without a tenant predicate any holder of
+    // API_AUTH_SECRET could enumerate cross-tenant emails. Assert both
+    // predicates are applied to the users lookup.
+    const OTHER_USER = "44444444-4444-4444-4444-444444444444";
+    stageAgentRow();
+    stageTemplateRow();
+    stageTenantSlug();
+    rowsQueue.push([]); // guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([]); // users lookup — empty because predicate rejects cross-tenant
+    await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+      currentUserId: OTHER_USER,
+    });
+    // Find the users lookup where-call: it's the one whose eq-pairs
+    // include users.id = OTHER_USER.
+    const usersWhere = whereCalls.find((w) =>
+      collectEqPairs(w).some(
+        (p) => p.col === "users.id" && p.val === OTHER_USER,
+      ),
+    );
+    expect(usersWhere).toBeDefined();
+    const pairs = collectEqPairs(usersWhere);
+    expect(pairs).toContainEqual({ col: "users.id", val: OTHER_USER });
+    expect(pairs).toContainEqual({ col: "users.tenant_id", val: TENANT_ID });
+  });
+
+  it("passes CURRENT_USER_EMAIL through to default-skill envOverrides", async () => {
+    stageAgentRow();
+    stageTemplateRow();
+    stageTenantSlug();
+    rowsQueue.push([]); // guardrail
+    rowsQueue.push([]); // kbs
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+      currentUserEmail: "rep@acme.test",
+    });
+    const threadMgmt = cfg.skillsConfig.find(
+      (s) => s.skillId === "agent-thread-management",
+    );
+    expect(threadMgmt?.envOverrides?.CURRENT_USER_EMAIL).toBe("rep@acme.test");
+    expect(threadMgmt?.s3Key).toBe(
+      "tenants/acme/skill-catalog/agent-thread-management",
+    );
+  });
+
+  it("injects tenant built-in tools when template Web Search is enabled", async () => {
+    stageAgentRow();
+    stageTemplateRow({ web_search: { enabled: true } });
+    stageTenantSlug();
+    rowsQueue.push([]); // guardrail
+    rowsQueue.push([]); // kbs
+    mockLoadTenantBuiltinTools.mockResolvedValueOnce([
+      {
+        toolSlug: "web-search",
+        provider: "serper",
+        envOverrides: { SERPER_API_KEY: "abc" },
+      },
+    ]);
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    const webSearch = cfg.skillsConfig.find((s) => s.skillId === "web-search");
+    expect(webSearch).toBeDefined();
+    expect(webSearch?.s3Key).toBe("tenants/acme/skill-catalog/web-search");
+    expect(webSearch?.envOverrides).toEqual({ SERPER_API_KEY: "abc" });
+  });
+
+  it("does not inject web-search when the template Web Search opt-in is null", async () => {
+    stageAgentRow();
+    stageTemplateRow({ web_search: null });
+    stageTenantSlug();
+    rowsQueue.push([]); // guardrail
+    rowsQueue.push([]); // kbs
+    mockLoadTenantBuiltinTools.mockResolvedValueOnce([
+      {
+        toolSlug: "web-search",
+        provider: "serper",
+        envOverrides: { SERPER_API_KEY: "abc" },
+      },
+    ]);
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.skillsConfig.some((s) => s.skillId === "web-search")).toBe(
+      false,
+    );
+  });
+
+  it("resolves Web Extraction runtime config only when the template opt-in and tenant config are present", async () => {
+    stageAgentRow({ web_extract: { enabled: true } });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    mockLoadTenantWebExtractConfig.mockResolvedValueOnce({
+      toolSlug: "web-extract",
+      provider: "firecrawl",
+      apiKey: "fc-test-key",
+      config: { formats: ["markdown"] },
+      secretRef: "secret/firecrawl",
+    });
+
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+
+    expect(mockLoadTenantWebExtractConfig).toHaveBeenCalledWith(TENANT_ID);
+    expect(cfg.webExtractConfig).toEqual({
+      toolSlug: "web-extract",
+      provider: "firecrawl",
+      apiKey: "fc-test-key",
+      config: { formats: ["markdown"] },
+    });
+  });
+
+  it("does not resolve Web Extraction secrets when the template opt-in is null or blocked", async () => {
+    stageAgentRow({ web_extract: null });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+
+    const disabledCfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+
+    expect(disabledCfg.webExtractConfig).toBeUndefined();
+    expect(mockLoadTenantWebExtractConfig).not.toHaveBeenCalled();
+
+    rowsQueue.length = 0;
+    stageAgentRow({
+      web_extract: { enabled: true },
+      blocked_tools: ["web_extract"],
+    });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+
+    const blockedCfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+
+    expect(blockedCfg.webExtractConfig).toBeUndefined();
+    expect(mockLoadTenantWebExtractConfig).not.toHaveBeenCalled();
+  });
+
+  it("delegates MCP config construction to buildMcpConfigs with the agent + human pair", async () => {
+    stageAgentRow();
+    stageTemplateRow();
+    stageTenantSlug();
+    rowsQueue.push([]); // guardrail
+    rowsQueue.push([]); // kbs
+    mockBuildMcpConfigs.mockResolvedValueOnce([
+      { name: "admin-ops", url: "https://example.test/mcp" },
+    ]);
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+    expect(cfg.mcpConfigs).toEqual([
+      { name: "admin-ops", url: "https://example.test/mcp" },
+    ]);
+    expect(mockBuildMcpConfigs).toHaveBeenCalledWith(
+      AGENT_ID,
+      null,
+      expect.stringContaining("agent-runtime-config"),
+    );
+  });
+
+  it("includes an enabled global Research profile in the runtime config", async () => {
+    stageAgentRow();
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([]); // agent_capabilities
+    stageProfileRows([
+      {
+        id: "profile-research",
+        slug: "research",
+        name: "Research",
+        description: "Find sources.",
+        routing_guidance: "Use for cited research.",
+        instructions: "Research and cite sources.",
+        model_id: PROFILE_MODEL_ID,
+        enabled: true,
+        built_in_key: "research",
+        tool_policy: { builtInTools: ["web-search", "web-extract"] },
+        skill_policy: { skillSlugs: [] },
+        execution_controls: {
+          clarify: false,
+          maxRuntimeMs: 30_000,
+          reviewGate: true,
+          maxReviewLoops: 2,
+          loopPolicy: {
+            mode: "closed",
+            enabled: true,
+            maxIterations: 2,
+            maxReviewLoops: 2,
+            reviewGate: true,
+            externalReviewerPolicy: "profile_required",
+            failBehavior: "best_effort_with_warning",
+          },
+        },
+      },
+    ]);
+    rowsQueue.push([]); // space assignments
+    rowsQueue.push([]); // MCP server catalog
+
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+
+    expect(cfg.agentProfilesConfig).toEqual([
+      expect.objectContaining({
+        slug: "research",
+        modelId: PROFILE_MODEL_ID,
+        availability: { scope: "global", spaceIds: [] },
+        builtInTools: ["web-search", "web-extract"],
+        executionControls: expect.objectContaining({
+          foreground: true,
+          clarify: false,
+          maxSubagentDepth: 0,
+          maxRuntimeMs: 30_000,
+          reviewGate: true,
+          maxReviewLoops: 2,
+          loopPolicy: {
+            mode: "closed",
+            enabled: true,
+            maxIterations: 2,
+            maxReviewLoops: 2,
+            reviewGate: true,
+            externalReviewerPolicy: "profile_required",
+            failBehavior: "best_effort_with_warning",
+            maxRuntimeMs: 30_000,
+          },
+        }),
+      }),
+    ]);
+  });
+
+  it("excludes a Space-restricted Coding profile when the invocation Space is not assigned", async () => {
+    stageAgentRow();
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([]); // agent_capabilities
+    rowsQueue.push([]); // Space overrides lookup
+    stageProfileRows([
+      {
+        id: "profile-coding",
+        slug: "coding",
+        name: "Coding",
+        description: null,
+        routing_guidance: null,
+        instructions: "Code carefully.",
+        model_id: PROFILE_MODEL_ID,
+        enabled: true,
+        built_in_key: "coding",
+        tool_policy: { builtInTools: ["bash"] },
+        skill_policy: { skillSlugs: [] },
+        execution_controls: {},
+      },
+    ]);
+    rowsQueue.push([
+      { profile_id: "profile-coding", space_id: "space-engineering" },
+    ]); // space assignments
+    rowsQueue.push([]); // MCP server catalog
+
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+      spaceId: "space-finance",
+    });
+
+    expect(cfg.agentProfilesConfig).toEqual([]);
+  });
+
+  it("includes a Space-restricted Coding profile when the invocation Space is assigned", async () => {
+    stageAgentRow();
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([]); // agent_capabilities
+    rowsQueue.push([]); // Space overrides lookup
+    stageProfileRows([
+      {
+        id: "profile-coding",
+        slug: "coding",
+        name: "Coding",
+        description: null,
+        routing_guidance: null,
+        instructions: "Code carefully.",
+        model_id: PROFILE_MODEL_ID,
+        enabled: true,
+        built_in_key: "coding",
+        tool_policy: { builtInTools: ["bash", "execute_code"] },
+        skill_policy: { skillSlugs: ["repo-review"] },
+        execution_controls: {},
+      },
+    ]);
+    rowsQueue.push([
+      { profile_id: "profile-coding", space_id: "space-engineering" },
+    ]); // space assignments
+    rowsQueue.push([]); // MCP server catalog
+
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+      spaceId: "space-engineering",
+    });
+
+    expect(cfg.agentProfilesConfig).toEqual([
+      expect.objectContaining({
+        slug: "coding",
+        builtInTools: ["bash", "execute_code"],
+        skillSlugs: ["repo-review"],
+        availability: {
+          scope: "space_restricted",
+          spaceIds: ["space-engineering"],
+        },
+      }),
+    ]);
+  });
+
+  it("compiles profile MCP server access into server display data and operation allowlists", async () => {
+    stageAgentRow();
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([]); // agent_capabilities
+    mockBuildMcpConfigs.mockResolvedValueOnce([
+      {
+        name: "twenty-crm",
+        url: "https://twenty.example/mcp",
+        availableTools: ["find_many_opportunities", "search_accounts"],
+        tools: ["find_many_opportunities"],
+      },
+    ]);
+    stageProfileRows([
+      {
+        id: "profile-analyst",
+        slug: "analyst",
+        name: "Analyst",
+        description: null,
+        routing_guidance: "Use for CRM analysis.",
+        instructions: "Analyze the CRM data.",
+        model_id: PROFILE_MODEL_ID,
+        enabled: true,
+        built_in_key: "analyst",
+        tool_policy: { builtInTools: [], mcpServers: ["twenty-crm"] },
+        skill_policy: { skillSlugs: [] },
+        execution_controls: {},
+      },
+    ]);
+    rowsQueue.push([]); // space assignments
+    rowsQueue.push([
+      {
+        id: "mcp-twenty",
+        slug: "twenty-crm",
+        name: "Twenty CRM",
+        tools: [
+          { name: "find_many_opportunities" },
+          { name: "search_accounts" },
+        ],
+      },
+    ]); // MCP server catalog
+
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+    });
+
+    expect(cfg.agentProfilesConfig[0]?.mcpServers).toEqual([
+      {
+        id: "mcp-twenty",
+        slug: "twenty-crm",
+        name: "Twenty CRM",
+        availableTools: ["find_many_opportunities", "search_accounts"],
+        allowedTools: ["find_many_opportunities"],
+      },
+    ]);
+    expect(cfg.agentProfilesConfig[0]?.mcpToolAllowlist).toEqual({
+      "twenty-crm": ["find_many_opportunities"],
+    });
+  });
+
+  it("excludes disabled profiles and profiles with unavailable or unapproved models", async () => {
+    stageAgentRow();
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([]); // agent_capabilities
+    rowsQueue.push([
+      {
+        id: "profile-disabled",
+        slug: "disabled",
+        name: "Disabled",
+        description: null,
+        routing_guidance: null,
+        instructions: "Nope.",
+        model_id: PROFILE_MODEL_ID,
+        enabled: false,
+        built_in_key: null,
+        tool_policy: {},
+        skill_policy: {},
+        execution_controls: {},
+      },
+      {
+        id: "profile-missing-model",
+        slug: "missing-model",
+        name: "Missing Model",
+        description: null,
+        routing_guidance: null,
+        instructions: "No model.",
+        model_id: "missing-model",
+        enabled: true,
+        built_in_key: null,
+        tool_policy: {},
+        skill_policy: {},
+        execution_controls: {},
+      },
+      {
+        id: "profile-unapproved",
+        slug: "unapproved",
+        name: "Unapproved",
+        description: null,
+        routing_guidance: null,
+        instructions: "Not approved.",
+        model_id: PROFILE_MODEL_ID,
+        enabled: true,
+        built_in_key: null,
+        tool_policy: {},
+        skill_policy: {},
+        execution_controls: {},
+      },
+    ]);
+    rowsQueue.push([]); // approved models for user
+    rowsQueue.push([]); // space assignments
+    rowsQueue.push([]); // MCP server catalog
+
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+      currentUserId: USER_ID,
+      currentUserEmail: "rep@acme.test",
+    });
+
+    expect(cfg.agentProfilesConfig).toEqual([]);
+  });
+
+  it("overlays Space runtime overrides when spaceId is provided", async () => {
+    stageAgentRow({ sandbox: { environment: "default-public" } });
+    stageTenantSlug();
+    rowsQueue.push([]); // default guardrail
+    rowsQueue.push([]); // kbs
+    rowsQueue.push([]); // agent_capabilities
+    rowsQueue.push([
+      {
+        model_override: "us.anthropic.claude-opus-4-7",
+        guardrail_id_override: "guardrail-finance",
+        budget_monthly_cents_override: 25_000,
+        budget_paused_override: true,
+        sandbox_override: false,
+      },
+    ]); // Space overrides
+    rowsQueue.push([
+      {
+        bedrock_guardrail_id: "bg-finance",
+        bedrock_version: "2",
+      },
+    ]); // override guardrail
+
+    const cfg = await resolveAgentRuntimeConfig({
+      tenantId: TENANT_ID,
+      agentId: AGENT_ID,
+      spaceId: "space-finance",
+    });
+
+    expect(cfg.templateModel).toBe("us.anthropic.claude-opus-4-7");
+    expect(cfg.guardrailId).toBe("guardrail-finance");
+    expect(cfg.guardrailConfig).toEqual({
+      guardrailIdentifier: "bg-finance",
+      guardrailVersion: "2",
+    });
+    expect(cfg.budgetMonthlyCents).toBe(25_000);
+    expect(cfg.budgetPaused).toBe(true);
+    expect(cfg.sandboxTemplate).toBeNull();
+  });
+});

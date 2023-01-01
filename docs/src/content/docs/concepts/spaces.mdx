@@ -1,0 +1,129 @@
+---
+title: Spaces
+description: Contextual workrooms that give the tenant platform agent local context, access, tools, knowledge, triggers, and runtime policy.
+---
+
+import { LinkCard, CardGrid, Aside } from "@astrojs/starlight/components";
+
+A Space is the workroom around a piece of work. It tells the tenant platform agent where the work is happening, who can participate, what local context matters, which capabilities are available, and which runtime policy applies.
+
+Spaces keep the tenant model small. Operators configure one [Tenant Agent](/applications/admin/agents/) as the baseline, then create Spaces for teams, customers, projects, workflows, inboxes, or channels that need their own context and controls. A thread still records the work, and the agent still acts, but the Space explains why that turn had a specific workspace, trigger, knowledge set, tool set, and access boundary.
+
+For a practical walkthrough, see the [Spaces Guide](/guides/spaces/). This page is the concept reference.
+
+| Component | Responsibility                                                           |
+| --------- | ------------------------------------------------------------------------ |
+| Agents    | The runtime actor that reads, reasons, calls tools, and responds         |
+| Spaces    | The workroom context, access boundary, channel, and local policy         |
+| Threads   | The durable record of what happened in that workroom                     |
+| Goals     | The promoted outcome contract when a Thread becomes accountable workflow |
+
+<Aside type="note">
+  Older ThinkWork docs described many top-level managed agents. The current
+  managed model is one tenant platform agent shaped by Space context and folder
+  specialists.
+</Aside>
+
+## What a Space contains
+
+A Space can supply several kinds of local behavior:
+
+- Workspace files for the project, customer, team, workflow, or channel.
+- Space-owned Goal templates for repeatable workflows.
+- Public or private access and membership.
+- Triggers that start or wake work in that Space.
+- Tool and capability availability for work in that context.
+- Knowledge bases and Space-scoped memory.
+- Runtime policy such as inherited or local model, guardrail, budget, and sandbox settings when the UI exposes those controls.
+
+The tenant platform agent provides the broad baseline. The Space narrows it for the current workroom.
+
+## Read this section
+
+Start with Workspace Context and Access and Membership. Then read Triggers and Channels if work enters the Space from email, schedules, or webhooks. Read Tools, Knowledge and Memory, and Runtime Policy when you are deciding what the agent can use inside a Space.
+
+<CardGrid>
+  <LinkCard
+    title="Workspace Context"
+    icon="file"
+    href="/concepts/spaces/workspace-context/"
+    description="How Space files give the tenant platform agent local procedures, runbooks, customer notes, and project context."
+  />
+  <LinkCard
+    title="Access and Membership"
+    icon="user"
+    href="/concepts/spaces/access-and-membership/"
+    description="Public and Private Spaces, who can open them, and how membership changes what work can enter the Space."
+  />
+  <LinkCard
+    title="Triggers and Channels"
+    icon="time"
+    href="/concepts/spaces/triggers-and-channels/"
+    description="How chat, email, schedules, webhooks, and integrations create or wake work inside a Space."
+  />
+  <LinkCard
+    title="Tools"
+    icon="setting"
+    href="/concepts/spaces/tools/"
+    description="How Spaces participate in capability availability without replacing tenant MCP and built-in tool registration."
+  />
+  <LinkCard
+    title="Knowledge and Memory"
+    icon="open-book"
+    href="/concepts/spaces/knowledge-and-memory/"
+    description="How Space knowledge bases and scoped memory affect what the agent can know for a workroom."
+  />
+  <LinkCard
+    title="Runtime Policy"
+    icon="shield-check"
+    href="/concepts/spaces/runtime-policy/"
+    description="How Space policy relates to tenant-agent defaults for model, guardrail, budget, paused state, and sandbox behavior."
+  />
+  <LinkCard
+    title="Spaces and Threads"
+    icon="graph"
+    href="/concepts/spaces/spaces-and-threads/"
+    description="How Spaces shape the durable Threads that chat, email, automations, and integrations create."
+  />
+  <LinkCard
+    title="Goals"
+    icon="approve-check"
+    href="/concepts/goals/"
+    description="How selected Threads become accountable, folder-native workflows with outcome, owner, progress, and review."
+  />
+</CardGrid>
+
+## Spaces and Goals
+
+Use a Space for the workroom. Use a Goal when a Thread in that workroom should have an explicit outcome, owner, mode, progress model, completion rule, and review policy.
+
+In practice, the Space owns the reusable operating pattern. Customer Onboarding, for example, keeps its Goal template under the Space source folder as markdown files. When the workflow starts, ThinkWork creates a Thread, a Goal row, structured task rows, and a Thread Goal folder. The Thread remains the trace; the Goal explains what completion means.
+
+The sharp rule is:
+
+| Object      | Use it for                                                                              |
+| ----------- | --------------------------------------------------------------------------------------- |
+| Space       | Context, access, membership, triggers, knowledge, tools, and local policy               |
+| Thread      | Messages, turns, audit trail, channel metadata, and collaboration history               |
+| Goal        | Outcome, owner, Delegate/Collaborate mode, progress, completion, and review             |
+| Goal folder | Portable workflow context: `GOAL.md`, `PROGRESS.md`, decisions, artifacts, and handoffs |
+
+## Spaces vs. folder specialists
+
+Spaces and folder specialists solve different problems.
+
+Use a **Space** when the difference is about the workroom: project context, customer context, access, membership, channels, triggers, knowledge, memory, tool availability, or local policy.
+
+Use a **folder specialist** when the difference is reusable delegated behavior: research, triage, QA, drafting, finance review, onboarding, or another durable specialty under `workspaces/<slug>/`.
+
+The distinction is practical. A Finance Space can make the tenant platform agent work inside a finance context. A finance folder specialist can give the same platform agent reusable finance-review behavior that it may delegate to from multiple Spaces.
+
+## Related pages
+
+- [Spaces Guide](/guides/spaces/) - practical operator and end-user guide
+- [Admin - Spaces](/applications/admin/spaces/) - operator workflows for creating and configuring Spaces
+- [Agents](/concepts/agents/) - the tenant platform agent and folder specialists
+- [Threads](/concepts/threads/) - the durable work container shaped by Spaces
+- [Runtime Configuration](/concepts/agents/runtime-selection/) - tenant defaults and Space overrides
+- [Memory](/concepts/knowledge/) - knowledge, memory, and context sources
+- [Mobile - Threads & Chat](/applications/mobile/threads-and-chat/) - end-user chat in Spaces

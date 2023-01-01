@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Focused regression tests for scripts/post-deploy.sh.
+#
+# Run with:
+#   bash scripts/post-deploy.test.sh
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
+
+FAKEBIN="$TMPDIR/bin"
+mkdir -p "$FAKEBIN"
+
+cat > "$FAKEBIN/aws" <<'AWS'
+#!/usr/bin/env bash
+set -euo pipefail
+
+cmd="$1 $2"
+shift 2
+
+case "$cmd" in
+  "ssm get-parameter")
+    echo "thinkwork_dev_pi_active"
+    ;;
+  "bedrock-agentcore-control list-agent-runtimes")
+    if [[ "${LIST_RUNTIMES_FORBIDDEN:-0}" == "1" ]]; then
+      echo "aws: [ERROR]: An error occurred (ForbiddenException) when calling the ListAgentRuntimes operation: Forbidden" >&2
+      exit 254
+    fi
+    cat <<'JSON'
+{
+  "agentRuntimes": [
+    {
+      "agentRuntimeId": "thinkwork_dev_pi_active",
+      "agentRuntimeName": "thinkwork_dev_pi_active",
+      "status": "READY"
+    },
+    {
+      "agentRuntimeId": "thinkwork_dev_pi_orphan",
+      "agentRuntimeName": "thinkwork_dev_pi_orphan",
+      "status": "READY"
+    }
+  ]
+}
+JSON
+    ;;
+  "bedrock-agentcore-control get-agent-runtime")
+    runtime_id=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --agent-runtime-id) runtime_id="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if [[ "${GET_RUNTIME_FORBIDDEN:-0}" == "1" ]]; then
+      echo "aws: [ERROR]: An error occurred (ForbiddenException) when calling the GetAgentRuntime operation: Forbidden" >&2
+      exit 254
+    fi
+    if [[ "$runtime_id" == "thinkwork_dev_pi_active" ]]; then
+      image_sha="${ACTIVE_IMAGE_SHA:?}"
+      version="35"
+      name="thinkwork_dev_pi_active"
+    else
+      image_sha="${ORPHAN_IMAGE_SHA:?}"
+      version="1"
+      name="thinkwork_dev_pi_orphan"
+    fi
+    cat <<JSON
+{
+  "agentRuntimeId": "$runtime_id",
+  "agentRuntimeName": "$name",
+  "status": "READY",
+  "agentRuntimeVersion": "$version",
+  "agentRuntimeArtifact": {
+    "containerConfiguration": {
+      "containerUri": "487219502366.dkr.ecr.us-east-1.amazonaws.com/thinkwork-dev-agentcore:${image_sha}-arm64"
+    }
+  }
+}
+JSON
+    ;;
+  "bedrock-agentcore-control list-agent-runtime-endpoints")
+    runtime_id=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --agent-runtime-id) runtime_id="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if [[ "$runtime_id" == "thinkwork_dev_pi_active" ]]; then
+      live="35"
+    else
+      live="1"
+    fi
+    cat <<JSON
+{
+  "runtimeEndpoints": [
+    {
+      "name": "DEFAULT",
+      "status": "READY",
+      "liveVersion": "$live",
+      "targetVersion": null
+    }
+  ]
+}
+JSON
+    ;;
+  *)
+    echo "unexpected aws command: $cmd" >&2
+    exit 99
+    ;;
+esac
+AWS
+chmod +x "$FAKEBIN/aws"
+
+cat > "$FAKEBIN/timeout" <<'TIMEOUT'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${TIMEOUT_SHOULD_EXPIRE:-0}" == "1" ]]; then
+  exit 124
+fi
+
+shift
+exec "$@"
+TIMEOUT
+chmod +x "$FAKEBIN/timeout"
+
+assert_fails_when_active_runtime_image_is_stale() {
+  local source_sha="$1"
+  local stale_sha="$2"
+  local fresh_sha="$3"
+
+  set +e
+  PATH="$FAKEBIN:$PATH" ACTIVE_IMAGE_SHA="$stale_sha" ORPHAN_IMAGE_SHA="$fresh_sha" \
+    bash "$ROOT/scripts/post-deploy.sh" --stage dev --region us-east-1 --min-source-sha "$source_sha" --strict \
+    >"$TMPDIR/stale.out" 2>"$TMPDIR/stale.err"
+  local status=$?
+  set -e
+
+  if [[ "$status" -eq 0 ]]; then
+    echo "expected stale active runtime image to fail strict probe" >&2
+    cat "$TMPDIR/stale.out" >&2
+    exit 1
+  fi
+  grep -q "does not include required source sha=$source_sha" "$TMPDIR/stale.out"
+}
+
+assert_passes_when_active_runtime_image_contains_source() {
+  local source_sha="$1"
+  local stale_sha="$2"
+  local fresh_sha="$3"
+
+  PATH="$FAKEBIN:$PATH" ACTIVE_IMAGE_SHA="$fresh_sha" ORPHAN_IMAGE_SHA="$stale_sha" \
+    bash "$ROOT/scripts/post-deploy.sh" --stage dev --region us-east-1 --min-source-sha "$source_sha" --strict \
+    >"$TMPDIR/fresh.out" 2>"$TMPDIR/fresh.err"
+
+  grep -q "post-deploy] ok" "$TMPDIR/fresh.out"
+}
+
+assert_rejects_legacy_strands_runtime() {
+  set +e
+  PATH="$FAKEBIN:$PATH" ACTIVE_IMAGE_SHA="$fresh_sha" ORPHAN_IMAGE_SHA="$stale_sha" \
+    bash "$ROOT/scripts/post-deploy.sh" --stage dev --region us-east-1 --runtime strands --strict \
+    >"$TMPDIR/strands.out" 2>"$TMPDIR/strands.err"
+  local status=$?
+  set -e
+
+  if [[ "$status" -eq 0 ]]; then
+    echo "expected legacy Strands runtime probe to be rejected" >&2
+    exit 1
+  fi
+  grep -q "legacy Strands runtime is retired" "$TMPDIR/strands.err"
+}
+
+assert_uses_ssm_runtime_without_list_permission() {
+  local source_sha="$1"
+  local stale_sha="$2"
+  local fresh_sha="$3"
+
+  PATH="$FAKEBIN:$PATH" LIST_RUNTIMES_FORBIDDEN=1 ACTIVE_IMAGE_SHA="$fresh_sha" ORPHAN_IMAGE_SHA="$stale_sha" \
+    bash "$ROOT/scripts/post-deploy.sh" --stage dev --region us-east-1 --min-source-sha "$source_sha" --strict \
+    >"$TMPDIR/ssm.out" 2>"$TMPDIR/ssm.err"
+
+  grep -q "active runtime: thinkwork_dev_pi_active" "$TMPDIR/ssm.out"
+  grep -q "post-deploy] ok" "$TMPDIR/ssm.out"
+}
+
+assert_skips_when_active_runtime_get_is_forbidden() {
+  local source_sha="$1"
+  local stale_sha="$2"
+  local fresh_sha="$3"
+
+  PATH="$FAKEBIN:$PATH" GET_RUNTIME_FORBIDDEN=1 ACTIVE_IMAGE_SHA="$fresh_sha" ORPHAN_IMAGE_SHA="$stale_sha" \
+    bash "$ROOT/scripts/post-deploy.sh" --stage dev --region us-east-1 --min-source-sha "$source_sha" --strict \
+    >"$TMPDIR/get-forbidden.out" 2>"$TMPDIR/get-forbidden.err"
+
+  grep -q "active runtime: thinkwork_dev_pi_active" "$TMPDIR/get-forbidden.out"
+  grep -q "skipping AgentCore control-plane drift probe" "$TMPDIR/get-forbidden.err"
+}
+
+assert_skips_when_active_runtime_get_times_out() {
+  local source_sha="$1"
+  local stale_sha="$2"
+  local fresh_sha="$3"
+
+  PATH="$FAKEBIN:$PATH" TIMEOUT_SHOULD_EXPIRE=1 ACTIVE_IMAGE_SHA="$fresh_sha" ORPHAN_IMAGE_SHA="$stale_sha" \
+    bash "$ROOT/scripts/post-deploy.sh" --stage dev --region us-east-1 --min-source-sha "$source_sha" --strict \
+    >"$TMPDIR/get-timeout.out" 2>"$TMPDIR/get-timeout.err"
+
+  grep -q "active runtime: thinkwork_dev_pi_active" "$TMPDIR/get-timeout.out"
+  grep -q "skipping AgentCore control-plane drift probe" "$TMPDIR/get-timeout.err"
+}
+
+source_sha="$(git -C "$ROOT" rev-parse HEAD~1)"
+stale_sha="$(git -C "$ROOT" rev-parse HEAD~2)"
+fresh_sha="$(git -C "$ROOT" rev-parse HEAD)"
+
+assert_fails_when_active_runtime_image_is_stale "$source_sha" "$stale_sha" "$fresh_sha"
+assert_passes_when_active_runtime_image_contains_source "$source_sha" "$stale_sha" "$fresh_sha"
+assert_rejects_legacy_strands_runtime
+assert_uses_ssm_runtime_without_list_permission "$source_sha" "$stale_sha" "$fresh_sha"
+assert_skips_when_active_runtime_get_is_forbidden "$source_sha" "$stale_sha" "$fresh_sha"
+assert_skips_when_active_runtime_get_times_out "$source_sha" "$stale_sha" "$fresh_sha"
+
+echo "post-deploy tests passed"

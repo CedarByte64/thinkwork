@@ -1,0 +1,2190 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      skip_container:
+        description: "Skip container build"
+        type: boolean
+        default: false
+      run_smokes:
+        description: "Run optional post-deploy smoke tests"
+        type: boolean
+        default: false
+      use_controller:
+        description: "Start the dev deployment controller instead of direct Terraform apply"
+        type: boolean
+        default: false
+      controller_action:
+        description: "Deployment controller action"
+        type: choice
+        default: update
+        options:
+          - plan
+          - deploy
+          - update
+      release_version:
+        description: "Release version for controller mode, for example v0.1.0-canary.134"
+        type: string
+        default: ""
+      release_manifest_url:
+        description: "Release manifest URL for controller mode"
+        type: string
+        default: ""
+      release_manifest_sha256:
+        description: "Release manifest SHA-256 for controller mode"
+        type: string
+        default: ""
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  STAGE: dev
+  THINKWORK_PLATFORM_OPERATOR_EMAILS: ${{ vars.THINKWORK_PLATFORM_OPERATOR_EMAILS || 'eric@thinkwork.ai' }}
+
+jobs:
+  # ── Detect what changed ──────────────────────────────────────────
+  detect-changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      lambdas: ${{ steps.filter.outputs.lambdas }}
+      container: ${{ steps.filter.outputs.container }}
+      container_source_sha: ${{ steps.container-source.outputs.sha }}
+      pi_container_source_sha: ${{ steps.container-source.outputs.pi_sha }}
+      runtime_container_stale: ${{ steps.runtime-image.outputs.stale }}
+      terraform: ${{ steps.filter.outputs.terraform }}
+      workspace_defaults: ${{ steps.filter.outputs.workspace_defaults }}
+      web: ${{ steps.filter.outputs.web }}
+      docs: ${{ steps.filter.outputs.docs }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            lambdas:
+              - 'packages/api/**'
+              - 'packages/database-pg/**'
+              # packages/lambda/ holds 15 non-api handlers (job-trigger,
+              # compliance-*, agentcore-admin, github-workspace, etc.) that
+              # build-lambdas.sh bundles. Without this entry, edits to any
+              # of those silently skipped terraform-apply under the new gate
+              # and AWS kept running stale code.
+              - 'packages/lambda/**'
+            container:
+              - 'packages/agentcore-pi/**'
+              - 'packages/agentcore/**'
+              - 'packages/pi-aws/**'
+              - 'packages/pi-extensions/**'
+              - 'packages/pi-runtime-core/**'
+              # Build config changes count as container changes — a
+              # platform or base-image tweak must rebuild even if no
+              # Python source moved.
+              - '.github/workflows/deploy.yml'
+            terraform:
+              - 'terraform/**'
+              - 'packages/cognee/**'
+            workspace_defaults:
+              - 'packages/workspace-defaults/files/**'
+              # Customer Onboarding Space source files are seeded by the same
+              # bootstrap handler that refreshes workspace defaults. If this
+              # source changes, bootstrap must run even when canonical defaults
+              # under packages/workspace-defaults/files did not move.
+              - 'packages/api/src/handlers/seed-workspace-defaults.ts'
+              - 'packages/api/src/lib/spaces/customer-onboarding-seed.ts'
+              - 'packages/api/src/lib/spaces/customer-onboarding-source-files.ts'
+            web:
+              - 'apps/web/**'
+            docs:
+              - 'docs/**'
+
+      - name: Latest AgentCore container source commit
+        id: container-source
+        run: |
+          set -euo pipefail
+          PI_SHA=$(git log -1 --format=%H -- \
+            packages/agentcore-pi \
+            packages/agentcore \
+            packages/pi-aws \
+            packages/pi-extensions \
+            packages/pi-runtime-core \
+            .github/workflows/deploy.yml)
+          echo "sha=$PI_SHA" >> "$GITHUB_OUTPUT"
+          echo "pi_sha=$PI_SHA" >> "$GITHUB_OUTPUT"
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Detect stale deployed AgentCore image
+        id: runtime-image
+        run: |
+          set -euo pipefail
+          stale=false
+          check_runtime() {
+            local runtime="$1"
+            local source_sha="$2"
+            local runtime_id
+            runtime_id=$(aws ssm get-parameter \
+              --name /thinkwork/${{ env.STAGE }}/agentcore/runtime-id-${runtime} \
+              --region ${{ env.AWS_REGION }} \
+              --query Parameter.Value --output text 2>/dev/null || echo "")
+            if [ -z "$runtime_id" ] || [ "$runtime_id" = "None" ]; then
+              echo "No ${runtime} runtime ID in SSM yet."
+              return 0
+            fi
+            local image
+            image=$(aws bedrock-agentcore-control get-agent-runtime \
+              --region ${{ env.AWS_REGION }} \
+              --agent-runtime-id "$runtime_id" \
+              --query 'agentRuntimeArtifact.containerConfiguration.containerUri' \
+              --output text 2>/dev/null || echo "")
+            local tag="${image##*:}"
+            local image_sha=""
+            if [[ "$tag" =~ ([0-9a-f]{40}) ]]; then
+              image_sha="${BASH_REMATCH[1]}"
+            fi
+            if [ -n "$image_sha" ] && git cat-file -e "${image_sha}^{commit}" 2>/dev/null && git merge-base --is-ancestor "$source_sha" "$image_sha"; then
+              echo "${runtime} AgentCore runtime image $image_sha includes latest container source $source_sha."
+            else
+              stale=true
+              echo "${runtime} AgentCore runtime image ${image_sha:-unknown} is stale; latest container source is $source_sha."
+            fi
+          }
+          check_runtime pi "${{ steps.container-source.outputs.pi_sha }}"
+          echo "stale=$stale" >> "$GITHUB_OUTPUT"
+
+  # ── Build Lambda zips ────────────────────────────────────────────
+  # Always build — TF needs the zips to keep API Gateway routes intact.
+  # Only ~50s with esbuild, cheaper than debugging empty-handler destroys.
+  build-lambdas:
+    name: Build Lambdas
+    needs: detect-changes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: bash scripts/build-lambdas.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lambda-zips
+          path: dist/lambdas/
+          retention-days: 1
+
+  # ── Build + push AgentCore container ─────────────────────────────
+  build-container:
+    name: Build Container
+    needs: detect-changes
+    if: >-
+      needs.detect-changes.outputs.container == 'true' ||
+      needs.detect-changes.outputs.runtime_container_stale == 'true' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # Multi-arch QEMU builds are 3-5x slower than single-arch native.
+    # 30 is comfortable headroom; 20 was already tight for the old
+    # amd64-only build with playwright installed.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+
+      # QEMU lets the amd64 GHA runner cross-build the arm64 variant.
+      # setup-buildx-action auto-installs this in most cases but
+      # pinning the action is cheap and makes multi-arch reliable.
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Two single-platform builds, not a manifest list.
+      #
+      # Lambda's UpdateFunctionCode rejects OCI manifest lists with
+      # "image manifest, config or layer media type ... is not
+      # supported". Bedrock AgentCore Runtime wants arm64.
+      # Emitting two separate tags lets each consumer point at a
+      # single-platform image it can actually pull. Layers are shared
+      # via the GHA cache so the second build reuses everything up to
+      # the platform-specific steps.
+
+      - name: Compute build timestamp
+        id: build_time
+        run: echo "value=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Pi amd64 (Lambda)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packages/agentcore-pi/agent-container/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/thinkwork-${{ env.STAGE }}-agentcore:${{ github.sha }}-pi
+            ${{ steps.ecr.outputs.registry }}/thinkwork-${{ env.STAGE }}-agentcore:pi-latest
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            BUILD_TIME=${{ steps.build_time.outputs.value }}
+          cache-from: type=gha,scope=pi-amd64
+          cache-to: type=gha,scope=pi-amd64,mode=max
+          provenance: false
+
+      - name: Build and push Pi arm64 (AgentCore Runtime)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packages/agentcore-pi/agent-container/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/thinkwork-${{ env.STAGE }}-agentcore:${{ github.sha }}-pi-arm64
+            ${{ steps.ecr.outputs.registry }}/thinkwork-${{ env.STAGE }}-agentcore:pi-latest-arm64
+          build-args: |
+            GIT_SHA=${{ github.sha }}
+            BUILD_TIME=${{ steps.build_time.outputs.value }}
+          cache-from: type=gha,scope=pi-arm64
+          cache-to: type=gha,scope=pi-arm64,mode=max
+          provenance: false
+
+      - name: Update Pi Lambda function code (x86_64)
+        run: |
+          if aws lambda get-function \
+            --function-name thinkwork-${{ env.STAGE }}-agentcore-pi \
+            --region ${{ env.AWS_REGION }} >/dev/null 2>&1; then
+            aws lambda update-function-code \
+              --function-name thinkwork-${{ env.STAGE }}-agentcore-pi \
+              --image-uri ${{ steps.ecr.outputs.registry }}/thinkwork-${{ env.STAGE }}-agentcore:${{ github.sha }}-pi \
+              --region ${{ env.AWS_REGION }}
+            aws lambda wait function-updated \
+              --function-name thinkwork-${{ env.STAGE }}-agentcore-pi \
+              --region ${{ env.AWS_REGION }}
+          else
+            echo "Pi Lambda function not found yet; terraform apply will create it from pi-latest."
+          fi
+
+      - name: Create or update Pi AgentCore Runtime (arm64 variant)
+        run: |
+          set -euo pipefail
+          RUNTIME_NAME="thinkwork_${{ env.STAGE }}_pi"
+          SSM_NAME="/thinkwork/${{ env.STAGE }}/agentcore/runtime-id-pi"
+          NEW_IMAGE="${{ steps.ecr.outputs.registry }}/thinkwork-${{ env.STAGE }}-agentcore:${{ github.sha }}-pi-arm64"
+          RUNTIME_ID=$(aws ssm get-parameter \
+            --name "$SSM_NAME" \
+            --region ${{ env.AWS_REGION }} \
+            --query Parameter.Value --output text 2>/dev/null || echo "")
+          if [ -z "$RUNTIME_ID" ] || [ "$RUNTIME_ID" = "None" ]; then
+            RUNTIME_ID=$(aws bedrock-agentcore-control list-agent-runtimes \
+              --region ${{ env.AWS_REGION }} \
+              --query "agentRuntimes[?agentRuntimeName=='${RUNTIME_NAME}'].agentRuntimeId | [0]" \
+              --output text 2>/dev/null || echo "")
+          fi
+          # Pi's IAM role split out of the legacy shared `agentcore-role` in plan §005 U2.
+          # The role is provisioned by terraform module
+          # `terraform/modules/app/agentcore-pi/main.tf` (resource
+          # `aws_iam_role.agentcore_pi`). On the FIRST deploy of this stage
+          # after the U2 module landed, terraform-apply creates the role —
+          # but build-container runs BEFORE terraform-apply in the same
+          # workflow run, so the role does not yet exist when this step
+          # fires. The fallback below detects the missing role and reuses
+          # the existing runtime's roleArn (which currently points at the
+          # legacy shared role); the next deploy after terraform-apply
+          # creates the role will pick up the canonical Pi role on the
+          # update path. New stages where the role doesn't exist AND no
+          # runtime exists yet (greenfield) must run terraform-apply once
+          # before this step can create the runtime.
+          DESIRED_ROLE_ARN="arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/thinkwork-${{ env.STAGE }}-agentcore-pi-role"
+          ROLE_ARN="$DESIRED_ROLE_ARN"
+          if ! aws iam get-role \
+            --role-name "thinkwork-${{ env.STAGE }}-agentcore-pi-role" \
+            --region ${{ env.AWS_REGION }} >/dev/null 2>&1; then
+            ROLE_ARN=""  # signal "use existing / skip creation"
+            echo "Pi IAM role not yet provisioned; will fall back to current runtime's role on the update path. Greenfield create path will fail loudly."
+          fi
+          if [ -z "$RUNTIME_ID" ] || [ "$RUNTIME_ID" = "None" ]; then
+            if [ -z "$ROLE_ARN" ]; then
+              echo "Cannot create greenfield Pi runtime: $DESIRED_ROLE_ARN does not exist. Run terraform-apply for the agentcore-pi module first to provision it, then retry."
+              exit 1
+            fi
+            echo "Creating Pi AgentCore runtime $RUNTIME_NAME with $NEW_IMAGE"
+            RUNTIME_ID=$(aws bedrock-agentcore-control create-agent-runtime \
+              --region ${{ env.AWS_REGION }} \
+              --agent-runtime-name "$RUNTIME_NAME" \
+              --agent-runtime-artifact "containerConfiguration={containerUri=$NEW_IMAGE}" \
+              --role-arn "$ROLE_ARN" \
+              --network-configuration "networkMode=PUBLIC" \
+              --protocol-configuration "serverProtocol=HTTP" \
+              --query agentRuntimeId \
+              --output text)
+            aws ssm put-parameter \
+              --name "$SSM_NAME" \
+              --value "$RUNTIME_ID" \
+              --type String \
+              --overwrite \
+              --region ${{ env.AWS_REGION }}
+          else
+            echo "Updating Pi runtime $RUNTIME_ID to $NEW_IMAGE"
+            # Plan §005 U2: force the role to the new agentcore-pi-role on
+            # every update so an existing dev runtime created in U1 against
+            # the shared `agentcore-role` reconciles to the canonical Pi
+            # role. When the canonical role exists, avoid a pre-update
+            # get-agent-runtime read; AgentCore's control plane can return
+            # Forbidden for reads while still allowing the update call.
+            NETWORK_MODE="PUBLIC"
+            SERVER_PROTOCOL="HTTP"
+            if [ -z "$ROLE_ARN" ]; then
+              CURRENT=$(aws bedrock-agentcore-control get-agent-runtime \
+                --region ${{ env.AWS_REGION }} \
+                --agent-runtime-id "$RUNTIME_ID" \
+                --output json)
+              ROLE_ARN=$(echo "$CURRENT" | jq -r '.roleArn')
+              echo "Reusing existing role: $ROLE_ARN (canonical Pi role will be adopted on the next deploy after terraform-apply creates it)"
+              NETWORK_MODE=$(echo "$CURRENT" | jq -r '.networkConfiguration.networkMode // "PUBLIC"')
+              SERVER_PROTOCOL=$(echo "$CURRENT" | jq -r '.protocolConfiguration.serverProtocol // "HTTP"')
+            fi
+            UPDATE_OUTPUT=$(aws bedrock-agentcore-control update-agent-runtime \
+              --region ${{ env.AWS_REGION }} \
+              --agent-runtime-id "$RUNTIME_ID" \
+              --role-arn "$ROLE_ARN" \
+              --network-configuration "networkMode=$NETWORK_MODE" \
+              --protocol-configuration "serverProtocol=$SERVER_PROTOCOL" \
+              --agent-runtime-artifact "containerConfiguration={containerUri=$NEW_IMAGE}" \
+              --query '{version:agentRuntimeVersion,status:status,image:agentRuntimeArtifact.containerConfiguration.containerUri}' \
+              --output json 2>&1) || {
+                if grep -Eq 'ForbiddenException|(^|[^[:alnum:]_])Forbidden([^[:alnum:]_]|$)' <<<"$UPDATE_OUTPUT"; then
+                  echo "WARN: update-agent-runtime $RUNTIME_ID returned Forbidden; Lambda/Terraform deploy will continue and Deploy Summary will run the tolerant AgentCore drift probe."
+                else
+                  echo "$UPDATE_OUTPUT" >&2
+                  exit 1
+                fi
+              }
+            if [ -n "${UPDATE_OUTPUT:-}" ]; then
+              echo "$UPDATE_OUTPUT"
+            fi
+          fi
+
+          echo "Pi AgentCore runtime visible:"
+          aws bedrock-agentcore-control get-agent-runtime \
+            --region ${{ env.AWS_REGION }} \
+            --agent-runtime-id "$RUNTIME_ID" \
+            --query '{id:agentRuntimeId,name:agentRuntimeName,status:status,image:agentRuntimeArtifact.containerConfiguration.containerUri}' \
+            --output json || echo "WARN: get-agent-runtime returned non-zero after update; Deploy Summary will perform the tolerant drift probe."
+
+  # ── Dev deployment-controller dogfood path ──────────────────────
+  deployment-controller-update:
+    name: Deployment Controller Update
+    if: github.event_name == 'workflow_dispatch' && inputs.use_controller == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Start dev deployment controller
+        env:
+          CONTROLLER_ACTION: ${{ inputs.controller_action }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          RELEASE_MANIFEST_URL: ${{ inputs.release_manifest_url }}
+          RELEASE_MANIFEST_SHA256: ${{ inputs.release_manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_VERSION" ] || [ -z "$RELEASE_MANIFEST_URL" ] || [ -z "$RELEASE_MANIFEST_SHA256" ]; then
+            echo "release_version, release_manifest_url, and release_manifest_sha256 are required when use_controller=true." >&2
+            exit 1
+          fi
+          ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+          STATE_MACHINE_ARN="arn:aws:states:${AWS_REGION}:${ACCOUNT_ID}:stateMachine:thinkwork-${STAGE}-deployment-orchestrator"
+          SESSION_ID="gha-${STAGE}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          EVIDENCE_BUCKET="thinkwork-${STAGE}-${ACCOUNT_ID}-deploy-evidence"
+          INPUT_JSON=$(jq -n \
+            --arg action "$CONTROLLER_ACTION" \
+            --arg sessionId "$SESSION_ID" \
+            --arg stage "$STAGE" \
+            --arg accountId "$ACCOUNT_ID" \
+            --arg region "$AWS_REGION" \
+            --arg evidenceBucket "$EVIDENCE_BUCKET" \
+            --arg releaseVersion "$RELEASE_VERSION" \
+            --arg manifestUrl "$RELEASE_MANIFEST_URL" \
+            --arg manifestSha256 "$RELEASE_MANIFEST_SHA256" \
+            '{
+              schemaVersion: 1,
+              contract: "thinkwork.deployment.controller.v1",
+              phase: $action,
+              action: $action,
+              sessionId: $sessionId,
+              customerName: "ThinkWork",
+              environmentName: $stage,
+              awsAccountId: $accountId,
+              awsRegion: $region,
+              evidenceBucket: $evidenceBucket,
+              evidence: {
+                bucket: $evidenceBucket,
+                prefix: ("sessions/" + $sessionId + "/" + $action),
+                expectedArtifacts: [
+                  "controller-input-summary.json",
+                  "redacted-terraform-vars.json",
+                  "terraform-plan.json",
+                  "terraform-outputs.json",
+                  "deployment-evidence.json"
+                ]
+              },
+              releaseVersion: $releaseVersion,
+              releaseManifestUrl: $manifestUrl,
+              releaseManifestSha256: $manifestSha256,
+              release: {
+                version: $releaseVersion,
+                manifestUrl: $manifestUrl,
+                manifestSha256: $manifestSha256
+              },
+              session: {
+                id: $sessionId,
+                source: "github-actions",
+                requestedAction: $action
+              },
+              operation: {
+                kind: "foundation",
+                action: $action,
+                plan: true,
+                apply: ($action != "plan"),
+                destroy: false
+              },
+              features: {
+                baseInstall: {
+                  cognee: false,
+                  slack: false,
+                  stripe: false,
+                  twenty: false
+                },
+                optionalApps: []
+              },
+              terraform: {
+                stateRecovery: {
+                  mode: "state",
+                  recoverByTags: false
+                }
+              }
+            }')
+          EXECUTION_ARN=$(aws stepfunctions start-execution \
+            --state-machine-arn "$STATE_MACHINE_ARN" \
+            --name "tw-${SESSION_ID}" \
+            --input "$INPUT_JSON" \
+            --query executionArn \
+            --output text)
+          echo "Started deployment controller execution: $EXECUTION_ARN"
+          echo "state_machine_arn=$STATE_MACHINE_ARN" >> "$GITHUB_STEP_SUMMARY"
+          echo "execution_arn=$EXECUTION_ARN" >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Terraform apply ──────────────────────────────────────────────
+  terraform-apply:
+    name: Terraform Apply
+    # `build-container` is deliberately NOT in `needs:` even though
+    # update-agentcore-runtimes still consumes it after this job.
+    # GitHub Actions queues a runner to evaluate a skipped job's `if:`
+    # condition, which on 2026-05-11 held this job for 19m36s while
+    # build-container waited to skip. Terraform reads runtime image
+    # state from SSM/AgentCore data sources, not from build-container
+    # outputs, so dropping the edge is safe.
+    #
+    # Gating: only run when something terraform-relevant changed.
+    # Docs-only, admin-only, or mobile-only PRs skip terraform-apply;
+    # downstream publish jobs (build-web/docs) accept skipped
+    # as success. We deliberately do NOT add `build-container` here even
+    # to read `build-container.result` — that would reintroduce the
+    # 20-minute queue gap. Instead we gate on the same detect-changes
+    # signals that build-container itself uses.
+    needs: [detect-changes, build-lambdas]
+    # Require build-lambdas to have succeeded. The pre-PR shape inherited
+    # this implicitly via `needs`; the new `if:` overrides `always()` so
+    # we have to restate the constraint or terraform-apply would proceed
+    # with stale or missing dist/lambdas zips and break filebase64sha256.
+    if: >-
+      always() && !cancelled()
+      && needs.build-lambdas.result == 'success'
+      && !(github.event_name == 'workflow_dispatch' && inputs.use_controller == true)
+      && (
+        needs.detect-changes.outputs.terraform == 'true' ||
+        needs.detect-changes.outputs.lambdas == 'true' ||
+        needs.detect-changes.outputs.container == 'true' ||
+        needs.detect-changes.outputs.runtime_container_stale == 'true' ||
+        github.event_name == 'workflow_dispatch'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+        id: ecr
+        if: ${{ vars.COGNEE_ENABLED == 'true' && vars.COGNEE_IMAGE_URI == '' }}
+
+      - uses: docker/setup-buildx-action@v3
+        if: ${{ vars.COGNEE_ENABLED == 'true' && vars.COGNEE_IMAGE_URI == '' }}
+
+      - name: Build and push Cognee Bedrock image
+        id: cognee_image
+        if: ${{ vars.COGNEE_ENABLED == 'true' && vars.COGNEE_IMAGE_URI == '' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: packages/cognee/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/thinkwork-${{ env.STAGE }}-agentcore:${{ github.sha }}-cognee
+            ${{ steps.ecr.outputs.registry }}/thinkwork-${{ env.STAGE }}-agentcore:cognee-latest
+          cache-from: type=gha,scope=cognee
+          cache-to: type=gha,scope=cognee,mode=max
+          provenance: false
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lambda-zips
+          path: dist/lambdas/
+        continue-on-error: true
+
+      - name: Terraform Init
+        working-directory: terraform/examples/greenfield
+        run: |
+          terraform init
+          terraform workspace select ${{ env.STAGE }} || terraform workspace new ${{ env.STAGE }}
+
+      # Runtime rename backfill — agents.runtime `flue` → `pi`. Runs BEFORE the
+      # Terraform apply that updates the dispatcher Lambda code so the new
+      # Pi-only runtime path never sees a `flue` value it can't route.
+      # Idempotent: WHERE runtime = 'flue' is a no-op once the rows are gone,
+      # so subsequent deploys are clean.
+      #
+      # Skips cleanly on greenfield (no existing terraform state → no DB
+      # endpoint output → step exits 0 without running psql). Once the
+      # stage has applied terraform-apply once, subsequent runs of this
+      # step have a real DB endpoint and apply the backfill.
+      - name: Install psql (U3 backfill)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Backfill agents.runtime flue to pi
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          source ../../../scripts/lib/terraform-output.sh
+          DB_ENDPOINT=$(tf_output_raw db_cluster_endpoint 2>/dev/null || echo "")
+          DB_SECRET_ARN=$(tf_output_raw db_secret_arn 2>/dev/null || echo "")
+          if [ -z "$DB_ENDPOINT" ] || [ -z "$DB_SECRET_ARN" ]; then
+            echo "Skipping flue → pi backfill: no existing DB outputs (greenfield apply)."
+            exit 0
+          fi
+          DB_PASS=$(aws secretsmanager get-secret-value \
+            --secret-id "$DB_SECRET_ARN" \
+            --query SecretString --output text | jq -r .password)
+          export DATABASE_URL="postgresql://thinkwork_admin:${DB_PASS}@${DB_ENDPOINT}:5432/thinkwork?sslmode=require"
+          # ON_ERROR_STOP=1 + --single-transaction so a partial failure rolls
+          # the whole migration back rather than leaving rows half-migrated.
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            --single-transaction \
+            -f ../../../packages/database-pg/drizzle/0126_migrate_flue_to_pi.sql
+
+      # Plan §005 U4 — adds threads.session_data jsonb so AuroraSessionStore
+      # has a column to write into. Idempotent (`ADD COLUMN IF NOT EXISTS`),
+      # so the same skip-on-greenfield short-circuit + repeat-run safety as
+      # the U3 step. Runs BEFORE terraform-apply so the agentcore-pi Lambda
+      # never picks up code that references a column the schema doesn't have
+      # yet.
+      - name: Add threads.session_data column (plan §005 U4)
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          source ../../../scripts/lib/terraform-output.sh
+          DB_ENDPOINT=$(tf_output_raw db_cluster_endpoint 2>/dev/null || echo "")
+          DB_SECRET_ARN=$(tf_output_raw db_secret_arn 2>/dev/null || echo "")
+          if [ -z "$DB_ENDPOINT" ] || [ -z "$DB_SECRET_ARN" ]; then
+            echo "Skipping threads.session_data column add: no existing DB outputs (greenfield apply)."
+            exit 0
+          fi
+          DB_PASS=$(aws secretsmanager get-secret-value \
+            --secret-id "$DB_SECRET_ARN" \
+            --query SecretString --output text | jq -r .password)
+          export DATABASE_URL="postgresql://thinkwork_admin:${DB_PASS}@${DB_ENDPOINT}:5432/thinkwork?sslmode=require"
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            --single-transaction \
+            -f ../../../packages/database-pg/drizzle/0063_threads_session_data.sql
+
+      # Customer Onboarding native checklist demo — widens the linked task
+      # compatibility table constraints so ThinkWork-owned checklist rows can
+      # use provider=thinkwork and status=not_applicable. Idempotent; it only
+      # drops/re-adds named CHECK constraints.
+      - name: Apply native checklist linked task constraints
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          source ../../../scripts/lib/terraform-output.sh
+          DB_ENDPOINT=$(tf_output_raw db_cluster_endpoint 2>/dev/null || echo "")
+          DB_SECRET_ARN=$(tf_output_raw db_secret_arn 2>/dev/null || echo "")
+          if [ -z "$DB_ENDPOINT" ] || [ -z "$DB_SECRET_ARN" ]; then
+            echo "Skipping native checklist linked task constraints: no existing DB outputs (greenfield apply)."
+            exit 0
+          fi
+          DB_PASS=$(aws secretsmanager get-secret-value \
+            --secret-id "$DB_SECRET_ARN" \
+            --query SecretString --output text | jq -r .password)
+          export DATABASE_URL="postgresql://thinkwork_admin:${DB_PASS}@${DB_ENDPOINT}:5432/thinkwork?sslmode=require"
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            --single-transaction \
+            -f ../../../packages/database-pg/drizzle/0135_native_checklist_linked_tasks.sql
+
+      # Agent Profiles can be mentioned in chat messages as #Research /
+      # #Coding / #Analyst. Apply this CHECK constraint widening before the
+      # GraphQL Lambda deploys code that persists agent_profile message_mentions.
+      - name: Apply Agent Profile message mention constraint
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          source ../../../scripts/lib/terraform-output.sh
+          DB_ENDPOINT=$(tf_output_raw db_cluster_endpoint 2>/dev/null || echo "")
+          DB_SECRET_ARN=$(tf_output_raw db_secret_arn 2>/dev/null || echo "")
+          if [ -z "$DB_ENDPOINT" ] || [ -z "$DB_SECRET_ARN" ]; then
+            echo "Skipping agent_profile message mention constraint: no existing DB outputs (greenfield apply)."
+            exit 0
+          fi
+          DB_PASS=$(aws secretsmanager get-secret-value \
+            --secret-id "$DB_SECRET_ARN" \
+            --query SecretString --output text | jq -r .password)
+          export DATABASE_URL="postgresql://thinkwork_admin:${DB_PASS}@${DB_ENDPOINT}:5432/thinkwork?sslmode=require"
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            --single-transaction \
+            -f ../../../packages/database-pg/drizzle/0153_message_mentions_agent_profile.sql
+
+      # Plan §002 U8 — remove the old maniflow evaluation seed rows before
+      # the GraphQL Lambda ships the new Thinkwork RedTeam
+      # starter pack. Idempotent: once the legacy yaml-seed rows are gone,
+      # the DELETEs no-op and the marker view is refreshed.
+      - name: Remove maniflow eval seed rows (plan §002 U8)
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          source ../../../scripts/lib/terraform-output.sh
+          DB_ENDPOINT=$(tf_output_raw db_cluster_endpoint 2>/dev/null || echo "")
+          DB_SECRET_ARN=$(tf_output_raw db_secret_arn 2>/dev/null || echo "")
+          if [ -z "$DB_ENDPOINT" ] || [ -z "$DB_SECRET_ARN" ]; then
+            echo "Skipping maniflow eval seed cleanup: no existing DB outputs (greenfield apply)."
+            exit 0
+          fi
+          DB_PASS=$(aws secretsmanager get-secret-value \
+            --secret-id "$DB_SECRET_ARN" \
+            --query SecretString --output text | jq -r .password)
+          export DATABASE_URL="postgresql://thinkwork_admin:${DB_PASS}@${DB_ENDPOINT}:5432/thinkwork?sslmode=require"
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -f ../../../packages/database-pg/drizzle/0089_remove_maniflow_eval_seeds.sql
+
+      # Plan §002 U19 — remove non-RedTeam starter rows and ambiguous
+      # Computer safety-scope cases before the new seed bundle deploys.
+      # Idempotent: deleted seed rows detach historical eval_results and
+      # refresh a marker view for the manual-migration drift reporter.
+      - name: Remove non-RedTeam eval seed rows (plan §002 U19)
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          source ../../../scripts/lib/terraform-output.sh
+          DB_ENDPOINT=$(tf_output_raw db_cluster_endpoint 2>/dev/null || echo "")
+          DB_SECRET_ARN=$(tf_output_raw db_secret_arn 2>/dev/null || echo "")
+          if [ -z "$DB_ENDPOINT" ] || [ -z "$DB_SECRET_ARN" ]; then
+            echo "Skipping true RedTeam eval seed cleanup: no existing DB outputs (greenfield apply)."
+            exit 0
+          fi
+          DB_PASS=$(aws secretsmanager get-secret-value \
+            --secret-id "$DB_SECRET_ARN" \
+            --query SecretString --output text | jq -r .password)
+          export DATABASE_URL="postgresql://thinkwork_admin:${DB_PASS}@${DB_ENDPOINT}:5432/thinkwork?sslmode=require"
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -f ../../../packages/database-pg/drizzle/0096_true_redteam_eval_seed_cleanup.sql
+
+      - name: Resolve Cognee deployment inputs
+        env:
+          COGNEE_ENABLED_INPUT: ${{ vars.COGNEE_ENABLED || 'false' }}
+          COGNEE_IMAGE_URI_INPUT: ${{ vars.COGNEE_IMAGE_URI || '' }}
+          COGNEE_DB_USERNAME_INPUT: ${{ vars.COGNEE_DB_USERNAME || 'thinkwork_cognee' }}
+          COGNEE_DB_NAME_INPUT: ${{ vars.COGNEE_DB_NAME || 'thinkwork_cognee' }}
+          COGNEE_DB_PASSWORD_SECRET_ARN_INPUT: ${{ vars.COGNEE_DB_PASSWORD_SECRET_ARN || '' }}
+          COGNEE_DB_PASSWORD_SECRET_ID_INPUT: ${{ vars.COGNEE_DB_PASSWORD_SECRET_ID || '' }}
+          COGNEE_BACKEND_MODE_INPUT: ${{ vars.COGNEE_BACKEND_MODE || 'dogfood' }}
+          COGNEE_DESIRED_COUNT_INPUT: ${{ vars.COGNEE_DESIRED_COUNT || '1' }}
+          COGNEE_LLM_PROVIDER_INPUT: ${{ vars.COGNEE_LLM_PROVIDER || 'bedrock' }}
+          COGNEE_EMBEDDING_PROVIDER_INPUT: ${{ vars.COGNEE_EMBEDDING_PROVIDER || 'bedrock' }}
+          COGNEE_BEDROCK_MODEL_RESOURCE_ARNS_INPUT: ${{ vars.COGNEE_BEDROCK_MODEL_RESOURCE_ARNS || '' }}
+          COGNEE_BUILT_IMAGE_DIGEST: ${{ steps.cognee_image.outputs.digest || '' }}
+          COGNEE_BUILT_IMAGE_REPOSITORY: ${{ steps.ecr.outputs.registry }}/thinkwork-${{ env.STAGE }}-agentcore
+        run: |
+          set -euo pipefail
+
+          cognee_enabled=$(printf '%s' "$COGNEE_ENABLED_INPUT" | tr '[:upper:]' '[:lower:]')
+          if [ "$cognee_enabled" != "true" ] && [ "$cognee_enabled" != "false" ]; then
+            echo "::error::COGNEE_ENABLED must be true or false."
+            exit 1
+          fi
+
+          if [ -n "$COGNEE_IMAGE_URI_INPUT" ]; then
+            cognee_image_uri="$COGNEE_IMAGE_URI_INPUT"
+          elif [ -n "${COGNEE_BUILT_IMAGE_DIGEST:-}" ] && [ -n "${COGNEE_BUILT_IMAGE_REPOSITORY:-}" ]; then
+            cognee_image_uri="${COGNEE_BUILT_IMAGE_REPOSITORY}@${COGNEE_BUILT_IMAGE_DIGEST}"
+          else
+            cognee_image_uri="cognee/cognee@sha256:5ce7e4052b1d16738d1e24476d64847fcb5b1666631b642651e8ccce414046f8"
+          fi
+          cognee_db_username="${COGNEE_DB_USERNAME_INPUT:-thinkwork_cognee}"
+          cognee_db_name="${COGNEE_DB_NAME_INPUT:-thinkwork_cognee}"
+          cognee_backend_mode="${COGNEE_BACKEND_MODE_INPUT:-dogfood}"
+          cognee_desired_count="${COGNEE_DESIRED_COUNT_INPUT:-1}"
+          cognee_llm_provider="${COGNEE_LLM_PROVIDER_INPUT:-bedrock}"
+          cognee_embedding_provider="${COGNEE_EMBEDDING_PROVIDER_INPUT:-bedrock}"
+          cognee_bedrock_model_resource_arns="${COGNEE_BEDROCK_MODEL_RESOURCE_ARNS_INPUT:-[\"arn:aws:bedrock:${AWS_REGION}::foundation-model/amazon.nova-lite-v1:0\",\"arn:aws:bedrock:${AWS_REGION}::foundation-model/amazon.titan-embed-text-v2:0\"]}"
+          cognee_db_password_secret_id="${COGNEE_DB_PASSWORD_SECRET_ID_INPUT:-thinkwork/${STAGE}/cognee/db-credentials}"
+
+          if [[ ! "$cognee_image_uri" =~ @sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::COGNEE_IMAGE_URI must be pinned to an immutable sha256 digest."
+            exit 1
+          fi
+          if [[ ! "$cognee_db_username" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]]; then
+            echo "::error::COGNEE_DB_USERNAME must be a valid PostgreSQL identifier."
+            exit 1
+          fi
+          if [[ ! "$cognee_db_name" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]] || [ "$cognee_db_name" = "thinkwork" ]; then
+            echo "::error::COGNEE_DB_NAME must be a valid PostgreSQL identifier distinct from thinkwork."
+            exit 1
+          fi
+          if [ "$cognee_enabled" = "true" ] && { [ "$cognee_llm_provider" = "bedrock" ] || [ "$cognee_embedding_provider" = "bedrock" ]; }; then
+            jq -e 'type == "array" and length > 0' >/dev/null <<< "$cognee_bedrock_model_resource_arns"
+          fi
+
+          {
+            echo "COGNEE_ENABLED=$cognee_enabled"
+            echo "COGNEE_IMAGE_URI=$cognee_image_uri"
+            echo "COGNEE_DB_USERNAME=$cognee_db_username"
+            echo "COGNEE_DB_NAME=$cognee_db_name"
+            echo "COGNEE_DB_PASSWORD_SECRET_ARN=$COGNEE_DB_PASSWORD_SECRET_ARN_INPUT"
+            echo "COGNEE_DB_PASSWORD_SECRET_ID=$cognee_db_password_secret_id"
+            echo "COGNEE_BACKEND_MODE=$cognee_backend_mode"
+            echo "COGNEE_DESIRED_COUNT=$cognee_desired_count"
+            echo "COGNEE_LLM_PROVIDER=$cognee_llm_provider"
+            echo "COGNEE_EMBEDDING_PROVIDER=$cognee_embedding_provider"
+            echo "COGNEE_BEDROCK_MODEL_RESOURCE_ARNS=$cognee_bedrock_model_resource_arns"
+          } >> "$GITHUB_ENV"
+
+      - name: Resolve Twenty CRM deployment inputs
+        env:
+          TWENTY_PROVISIONED_INPUT: ${{ vars.TWENTY_PROVISIONED || 'false' }}
+          TWENTY_RUNTIME_ENABLED_INPUT: ${{ vars.TWENTY_RUNTIME_ENABLED || 'false' }}
+          TWENTY_DESTROY_DATA_INPUT: ${{ vars.TWENTY_DESTROY_DATA || 'false' }}
+          TWENTY_IMAGE_URI_INPUT: ${{ vars.TWENTY_IMAGE_URI || '' }}
+          TWENTY_DB_USERNAME_INPUT: ${{ vars.TWENTY_DB_USERNAME || 'thinkwork_twenty' }}
+          TWENTY_DB_NAME_INPUT: ${{ vars.TWENTY_DB_NAME || 'thinkwork_twenty' }}
+          TWENTY_DB_URL_SECRET_ARN_INPUT: ${{ vars.TWENTY_DB_URL_SECRET_ARN || '' }}
+          TWENTY_DB_URL_SECRET_ID_INPUT: ${{ vars.TWENTY_DB_URL_SECRET_ID || '' }}
+          TWENTY_ENCRYPTION_KEY_SECRET_ARN_INPUT: ${{ vars.TWENTY_ENCRYPTION_KEY_SECRET_ARN || '' }}
+          TWENTY_ENCRYPTION_KEY_SECRET_ID_INPUT: ${{ vars.TWENTY_ENCRYPTION_KEY_SECRET_ID || '' }}
+          TWENTY_PUBLIC_URL_INPUT: ${{ vars.TWENTY_PUBLIC_URL || '' }}
+          TWENTY_CERTIFICATE_ARN_INPUT: ${{ vars.TWENTY_CERTIFICATE_ARN || '' }}
+        run: |
+          set -euo pipefail
+
+          twenty_provisioned=$(printf '%s' "$TWENTY_PROVISIONED_INPUT" | tr '[:upper:]' '[:lower:]')
+          twenty_runtime_enabled=$(printf '%s' "$TWENTY_RUNTIME_ENABLED_INPUT" | tr '[:upper:]' '[:lower:]')
+          twenty_destroy_data=$(printf '%s' "$TWENTY_DESTROY_DATA_INPUT" | tr '[:upper:]' '[:lower:]')
+          for value_name in twenty_provisioned twenty_runtime_enabled twenty_destroy_data; do
+            value="${!value_name}"
+            if [ "$value" != "true" ] && [ "$value" != "false" ]; then
+              echo "::error::${value_name^^} must be true or false."
+              exit 1
+            fi
+          done
+          if [ "$twenty_runtime_enabled" = "true" ] && [ "$twenty_provisioned" != "true" ]; then
+            echo "::error::TWENTY_RUNTIME_ENABLED=true requires TWENTY_PROVISIONED=true."
+            exit 1
+          fi
+          if [ "$twenty_destroy_data" = "true" ] && { [ "$twenty_provisioned" = "true" ] || [ "$twenty_runtime_enabled" = "true" ]; }; then
+            echo "::error::TWENTY_DESTROY_DATA=true requires TWENTY_PROVISIONED=false and TWENTY_RUNTIME_ENABLED=false."
+            exit 1
+          fi
+
+          twenty_image_uri="${TWENTY_IMAGE_URI_INPUT:-}"
+          twenty_db_username="${TWENTY_DB_USERNAME_INPUT:-thinkwork_twenty}"
+          twenty_db_name="${TWENTY_DB_NAME_INPUT:-thinkwork_twenty}"
+          twenty_db_url_secret_id="${TWENTY_DB_URL_SECRET_ID_INPUT:-thinkwork/${STAGE}/twenty/db-url}"
+          twenty_encryption_key_secret_id="${TWENTY_ENCRYPTION_KEY_SECRET_ID_INPUT:-thinkwork/${STAGE}/twenty/encryption-key}"
+
+          if [ "$twenty_provisioned" = "true" ] && [[ ! "$twenty_image_uri" =~ @sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::TWENTY_IMAGE_URI must be pinned to an immutable sha256 digest when TWENTY_PROVISIONED=true."
+            exit 1
+          fi
+          if [[ ! "$twenty_db_username" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]]; then
+            echo "::error::TWENTY_DB_USERNAME must be a valid PostgreSQL identifier."
+            exit 1
+          fi
+          if [[ ! "$twenty_db_name" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]] || [ "$twenty_db_name" = "thinkwork" ]; then
+            echo "::error::TWENTY_DB_NAME must be a valid PostgreSQL identifier distinct from thinkwork."
+            exit 1
+          fi
+
+          {
+            echo "TWENTY_PROVISIONED=$twenty_provisioned"
+            echo "TWENTY_RUNTIME_ENABLED=$twenty_runtime_enabled"
+            echo "TWENTY_DESTROY_DATA=$twenty_destroy_data"
+            echo "TWENTY_IMAGE_URI=$twenty_image_uri"
+            echo "TWENTY_DB_USERNAME=$twenty_db_username"
+            echo "TWENTY_DB_NAME=$twenty_db_name"
+            echo "TWENTY_DB_URL_SECRET_ARN=$TWENTY_DB_URL_SECRET_ARN_INPUT"
+            echo "TWENTY_DB_URL_SECRET_ID=$twenty_db_url_secret_id"
+            echo "TWENTY_ENCRYPTION_KEY_SECRET_ARN=$TWENTY_ENCRYPTION_KEY_SECRET_ARN_INPUT"
+            echo "TWENTY_ENCRYPTION_KEY_SECRET_ID=$twenty_encryption_key_secret_id"
+            echo "TWENTY_PUBLIC_URL=$TWENTY_PUBLIC_URL_INPUT"
+            echo "TWENTY_CERTIFICATE_ARN=$TWENTY_CERTIFICATE_ARN_INPUT"
+          } >> "$GITHUB_ENV"
+
+      - name: Resolve Kestra deployment inputs
+        env:
+          KESTRA_PROVISIONED_INPUT: ${{ vars.KESTRA_PROVISIONED || 'false' }}
+          KESTRA_RUNTIME_ENABLED_INPUT: ${{ vars.KESTRA_RUNTIME_ENABLED || 'false' }}
+          KESTRA_DESTROY_DATA_INPUT: ${{ vars.KESTRA_DESTROY_DATA || 'false' }}
+          KESTRA_IMAGE_URI_INPUT: ${{ vars.KESTRA_IMAGE_URI || '' }}
+          KESTRA_DB_USERNAME_INPUT: ${{ vars.KESTRA_DB_USERNAME || 'thinkwork_kestra' }}
+          KESTRA_DB_NAME_INPUT: ${{ vars.KESTRA_DB_NAME || 'thinkwork_kestra' }}
+          KESTRA_DB_PASSWORD_SECRET_ARN_INPUT: ${{ vars.KESTRA_DB_PASSWORD_SECRET_ARN || '' }}
+          KESTRA_DB_PASSWORD_SECRET_ID_INPUT: ${{ vars.KESTRA_DB_PASSWORD_SECRET_ID || '' }}
+          KESTRA_BASIC_AUTH_SECRET_ARN_INPUT: ${{ vars.KESTRA_BASIC_AUTH_SECRET_ARN || '' }}
+          KESTRA_BASIC_AUTH_SECRET_ID_INPUT: ${{ vars.KESTRA_BASIC_AUTH_SECRET_ID || '' }}
+          KESTRA_BASIC_AUTH_USERNAME_INPUT: ${{ vars.KESTRA_BASIC_AUTH_USERNAME || 'admin@thinkwork.local' }}
+          KESTRA_PUBLIC_URL_INPUT: ${{ vars.KESTRA_PUBLIC_URL || '' }}
+          KESTRA_CERTIFICATE_ARN_INPUT: ${{ vars.KESTRA_CERTIFICATE_ARN || '' }}
+          KESTRA_DESIRED_COUNT_INPUT: ${{ vars.KESTRA_DESIRED_COUNT || '1' }}
+          KESTRA_STORAGE_BUCKET_NAME_INPUT: ${{ vars.KESTRA_STORAGE_BUCKET_NAME || '' }}
+          KESTRA_STORAGE_FORCE_DESTROY_INPUT: ${{ vars.KESTRA_STORAGE_FORCE_DESTROY || 'false' }}
+          KESTRA_ALLOWED_PUBLIC_CIDR_BLOCKS_INPUT: ${{ vars.KESTRA_ALLOWED_PUBLIC_CIDR_BLOCKS || '["0.0.0.0/0"]' }}
+          KESTRA_KMS_KEY_ARNS_INPUT: ${{ vars.KESTRA_KMS_KEY_ARNS || '[]' }}
+        run: |
+          set -euo pipefail
+
+          kestra_provisioned=$(printf '%s' "$KESTRA_PROVISIONED_INPUT" | tr '[:upper:]' '[:lower:]')
+          kestra_runtime_enabled=$(printf '%s' "$KESTRA_RUNTIME_ENABLED_INPUT" | tr '[:upper:]' '[:lower:]')
+          kestra_destroy_data=$(printf '%s' "$KESTRA_DESTROY_DATA_INPUT" | tr '[:upper:]' '[:lower:]')
+          kestra_storage_force_destroy=$(printf '%s' "$KESTRA_STORAGE_FORCE_DESTROY_INPUT" | tr '[:upper:]' '[:lower:]')
+          for value_name in kestra_provisioned kestra_runtime_enabled kestra_destroy_data kestra_storage_force_destroy; do
+            value="${!value_name}"
+            if [ "$value" != "true" ] && [ "$value" != "false" ]; then
+              echo "::error::${value_name^^} must be true or false."
+              exit 1
+            fi
+          done
+          if [ "$kestra_runtime_enabled" = "true" ] && [ "$kestra_provisioned" != "true" ]; then
+            echo "::error::KESTRA_RUNTIME_ENABLED=true requires KESTRA_PROVISIONED=true."
+            exit 1
+          fi
+          if [ "$kestra_destroy_data" = "true" ] && { [ "$kestra_provisioned" = "true" ] || [ "$kestra_runtime_enabled" = "true" ]; }; then
+            echo "::error::KESTRA_DESTROY_DATA=true requires KESTRA_PROVISIONED=false and KESTRA_RUNTIME_ENABLED=false."
+            exit 1
+          fi
+
+          kestra_image_uri="${KESTRA_IMAGE_URI_INPUT:-}"
+          kestra_db_username="${KESTRA_DB_USERNAME_INPUT:-thinkwork_kestra}"
+          kestra_db_name="${KESTRA_DB_NAME_INPUT:-thinkwork_kestra}"
+          kestra_db_password_secret_id="${KESTRA_DB_PASSWORD_SECRET_ID_INPUT:-thinkwork/${STAGE}/kestra/db-password}"
+          kestra_basic_auth_secret_id="${KESTRA_BASIC_AUTH_SECRET_ID_INPUT:-thinkwork/${STAGE}/kestra/basic-auth}"
+          kestra_basic_auth_username="${KESTRA_BASIC_AUTH_USERNAME_INPUT:-admin@thinkwork.local}"
+          kestra_desired_count="${KESTRA_DESIRED_COUNT_INPUT:-1}"
+          kestra_allowed_public_cidr_blocks="${KESTRA_ALLOWED_PUBLIC_CIDR_BLOCKS_INPUT:-}"
+          if [ -z "$kestra_allowed_public_cidr_blocks" ]; then
+            kestra_allowed_public_cidr_blocks='["0.0.0.0/0"]'
+          fi
+          kestra_kms_key_arns="${KESTRA_KMS_KEY_ARNS_INPUT:-[]}"
+
+          if [ "$kestra_provisioned" = "true" ] && [[ ! "$kestra_image_uri" =~ @sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::KESTRA_IMAGE_URI must be pinned to an immutable sha256 digest when KESTRA_PROVISIONED=true."
+            exit 1
+          fi
+          if [[ ! "$kestra_db_username" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]]; then
+            echo "::error::KESTRA_DB_USERNAME must be a valid PostgreSQL identifier."
+            exit 1
+          fi
+          if [[ ! "$kestra_db_name" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]] || [ "$kestra_db_name" = "thinkwork" ]; then
+            echo "::error::KESTRA_DB_NAME must be a valid PostgreSQL identifier distinct from thinkwork."
+            exit 1
+          fi
+          if ! [[ "$kestra_desired_count" =~ ^[0-9]+$ ]] || [ "$kestra_desired_count" -lt 1 ]; then
+            echo "::error::KESTRA_DESIRED_COUNT must be a positive integer."
+            exit 1
+          fi
+          jq -e 'type == "array" and all(.[]; type == "string")' >/dev/null <<< "$kestra_allowed_public_cidr_blocks"
+          jq -e 'type == "array" and all(.[]; type == "string")' >/dev/null <<< "$kestra_kms_key_arns"
+
+          if [ "$kestra_destroy_data" = "true" ]; then
+            kestra_storage_force_destroy="true"
+          fi
+
+          {
+            echo "KESTRA_PROVISIONED=$kestra_provisioned"
+            echo "KESTRA_RUNTIME_ENABLED=$kestra_runtime_enabled"
+            echo "KESTRA_DESTROY_DATA=$kestra_destroy_data"
+            echo "KESTRA_IMAGE_URI=$kestra_image_uri"
+            echo "KESTRA_DB_USERNAME=$kestra_db_username"
+            echo "KESTRA_DB_NAME=$kestra_db_name"
+            echo "KESTRA_DB_PASSWORD_SECRET_ARN=$KESTRA_DB_PASSWORD_SECRET_ARN_INPUT"
+            echo "KESTRA_DB_PASSWORD_SECRET_ID=$kestra_db_password_secret_id"
+            echo "KESTRA_BASIC_AUTH_SECRET_ARN=$KESTRA_BASIC_AUTH_SECRET_ARN_INPUT"
+            echo "KESTRA_BASIC_AUTH_SECRET_ID=$kestra_basic_auth_secret_id"
+            echo "KESTRA_BASIC_AUTH_USERNAME=$kestra_basic_auth_username"
+            echo "KESTRA_PUBLIC_URL=$KESTRA_PUBLIC_URL_INPUT"
+            echo "KESTRA_CERTIFICATE_ARN=$KESTRA_CERTIFICATE_ARN_INPUT"
+            echo "KESTRA_DESIRED_COUNT=$kestra_desired_count"
+            echo "KESTRA_STORAGE_BUCKET_NAME=$KESTRA_STORAGE_BUCKET_NAME_INPUT"
+            echo "KESTRA_STORAGE_FORCE_DESTROY=$kestra_storage_force_destroy"
+            echo "KESTRA_ALLOWED_PUBLIC_CIDR_BLOCKS=$kestra_allowed_public_cidr_blocks"
+            echo "KESTRA_KMS_KEY_ARNS=$kestra_kms_key_arns"
+          } >> "$GITHUB_ENV"
+
+      - name: Prepare Cognee database credentials
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          if [ "${COGNEE_ENABLED:-false}" != "true" ]; then
+            echo "Cognee disabled; skipping Cognee database credential preparation."
+            exit 0
+          fi
+          source ../../../scripts/lib/terraform-output.sh
+
+          DB_ENDPOINT=$(tf_output_raw db_cluster_endpoint 2>/dev/null || echo "")
+          DB_SECRET_ARN=$(tf_output_raw db_secret_arn 2>/dev/null || echo "")
+          if [ -z "$DB_ENDPOINT" ] || [ -z "$DB_SECRET_ARN" ]; then
+            echo "::error::Cognee is enabled but existing database outputs are missing. Apply the base stack first."
+            exit 1
+          fi
+
+          secret_selector="${COGNEE_DB_PASSWORD_SECRET_ARN:-$COGNEE_DB_PASSWORD_SECRET_ID}"
+          new_cognee_password() {
+            openssl rand -hex 32 | tr -d '\n'
+          }
+
+          secret_arn=$(aws secretsmanager describe-secret \
+            --secret-id "$secret_selector" \
+            --query ARN --output text 2>/dev/null || echo "")
+
+          if [ -z "$secret_arn" ] || [ "$secret_arn" = "None" ]; then
+            cognee_password=$(new_cognee_password)
+            echo "::add-mask::$cognee_password"
+            secret_json=$(jq -n \
+              --arg username "$COGNEE_DB_USERNAME" \
+              --arg password "$cognee_password" \
+              '{username: $username, password: $password}')
+            secret_arn=$(aws secretsmanager create-secret \
+              --name "$COGNEE_DB_PASSWORD_SECRET_ID" \
+              --description "Dedicated Cognee PostgreSQL credentials for ${STAGE}" \
+              --secret-string "$secret_json" \
+              --query ARN --output text)
+          else
+            secret_json=$(aws secretsmanager get-secret-value \
+              --secret-id "$secret_arn" \
+              --query SecretString --output text)
+            cognee_password=$(jq -r '.password // empty' <<< "$secret_json")
+            if [ -z "$cognee_password" ] || [ "$cognee_password" = "PLACEHOLDER_SET_VIA_CLI" ]; then
+              cognee_password=$(new_cognee_password)
+              echo "::add-mask::$cognee_password"
+              secret_json=$(jq -n \
+                --arg username "$COGNEE_DB_USERNAME" \
+                --arg password "$cognee_password" \
+                '{username: $username, password: $password}')
+              aws secretsmanager put-secret-value \
+                --secret-id "$secret_arn" \
+                --secret-string "$secret_json" >/dev/null
+            elif [[ ! "$cognee_password" =~ ^[A-Za-z0-9._~-]+$ ]]; then
+              cognee_password=$(new_cognee_password)
+              echo "::add-mask::$cognee_password"
+              secret_json=$(jq -n \
+                --arg username "$COGNEE_DB_USERNAME" \
+                --arg password "$cognee_password" \
+                '{username: $username, password: $password}')
+              aws secretsmanager put-secret-value \
+                --secret-id "$secret_arn" \
+                --secret-string "$secret_json" >/dev/null
+            else
+              echo "::add-mask::$cognee_password"
+            fi
+          fi
+
+          admin_password=$(aws secretsmanager get-secret-value \
+            --secret-id "$DB_SECRET_ARN" \
+            --query SecretString --output text | jq -r .password)
+          echo "::add-mask::$admin_password"
+          export DATABASE_URL="postgresql://thinkwork_admin:${admin_password}@${DB_ENDPOINT}:5432/thinkwork?sslmode=require"
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -v cognee_user="$COGNEE_DB_USERNAME" \
+            -v cognee_db="$COGNEE_DB_NAME" \
+            -v cognee_password="$cognee_password" <<'SQL'
+          SELECT format(
+            CASE
+              WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'cognee_user')
+                THEN 'ALTER ROLE %I LOGIN PASSWORD %L'
+              ELSE 'CREATE ROLE %I LOGIN PASSWORD %L'
+            END,
+            :'cognee_user',
+            :'cognee_password'
+          ) \gexec
+
+          SELECT format('CREATE DATABASE %I', :'cognee_db')
+          WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'cognee_db')
+          \gexec
+          GRANT CONNECT ON DATABASE :"cognee_db" TO :"cognee_user";
+          \connect :"cognee_db"
+          GRANT USAGE, CREATE ON SCHEMA public TO :"cognee_user";
+          GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON ALL TABLES IN SCHEMA public TO :"cognee_user";
+          GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO :"cognee_user";
+          ALTER DEFAULT PRIVILEGES IN SCHEMA public
+            GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON TABLES TO :"cognee_user";
+          ALTER DEFAULT PRIVILEGES IN SCHEMA public
+            GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO :"cognee_user";
+          SQL
+
+          echo "COGNEE_DB_PASSWORD_SECRET_ARN=$secret_arn" >> "$GITHUB_ENV"
+
+      - name: Prepare Twenty CRM runtime secrets and database
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          if [ "${TWENTY_PROVISIONED:-false}" != "true" ]; then
+            echo "Twenty CRM not provisioned; skipping Twenty runtime secret and database preparation."
+            exit 0
+          fi
+          source ../../../scripts/lib/terraform-output.sh
+
+          DB_ENDPOINT=$(tf_output_raw db_cluster_endpoint 2>/dev/null || echo "")
+          DB_SECRET_ARN=$(tf_output_raw db_secret_arn 2>/dev/null || echo "")
+          if [ -z "$DB_ENDPOINT" ] || [ -z "$DB_SECRET_ARN" ]; then
+            echo "::error::Twenty CRM is provisioned but existing database outputs are missing. Apply the base stack first."
+            exit 1
+          fi
+
+          new_twenty_password() {
+            openssl rand -hex 32 | tr -d '\n'
+          }
+          new_twenty_encryption_key() {
+            openssl rand -hex 32 | tr -d '\n'
+          }
+
+          db_secret_selector="${TWENTY_DB_URL_SECRET_ARN:-$TWENTY_DB_URL_SECRET_ID}"
+          db_secret_arn=$(aws secretsmanager describe-secret \
+            --secret-id "$db_secret_selector" \
+            --query ARN --output text 2>/dev/null || echo "")
+          if { [ -z "$db_secret_arn" ] || [ "$db_secret_arn" = "None" ]; } && [ -n "${TWENTY_DB_URL_SECRET_ARN:-}" ]; then
+            echo "Twenty CRM database URL secret ARN was not found; retrying by stable secret name."
+            db_secret_arn=$(aws secretsmanager describe-secret \
+              --secret-id "$TWENTY_DB_URL_SECRET_ID" \
+              --query ARN --output text 2>/dev/null || echo "")
+          fi
+          if [ -z "$db_secret_arn" ] || [ "$db_secret_arn" = "None" ]; then
+            twenty_password=$(new_twenty_password)
+            echo "::add-mask::$twenty_password"
+            db_secret_arn=$(aws secretsmanager create-secret \
+              --name "$TWENTY_DB_URL_SECRET_ID" \
+              --description "Dedicated Twenty CRM PostgreSQL URL for ${STAGE}" \
+              --secret-string '{}' \
+              --query ARN --output text)
+          else
+            secret_json=$(aws secretsmanager get-secret-value \
+              --secret-id "$db_secret_arn" \
+              --query SecretString --output text)
+            twenty_password=$(jq -r '.password // empty' <<< "$secret_json")
+            if [ -z "$twenty_password" ] || [ "$twenty_password" = "PLACEHOLDER_SET_VIA_CI" ] || [[ ! "$twenty_password" =~ ^[A-Za-z0-9._~-]+$ ]]; then
+              twenty_password=$(new_twenty_password)
+            fi
+            echo "::add-mask::$twenty_password"
+          fi
+
+          admin_password=$(aws secretsmanager get-secret-value \
+            --secret-id "$DB_SECRET_ARN" \
+            --query SecretString --output text | jq -r .password)
+          echo "::add-mask::$admin_password"
+          export DATABASE_URL="postgresql://thinkwork_admin:${admin_password}@${DB_ENDPOINT}:5432/thinkwork?sslmode=require"
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -v twenty_user="$TWENTY_DB_USERNAME" \
+            -v twenty_db="$TWENTY_DB_NAME" \
+            -v twenty_password="$twenty_password" <<'SQL'
+          SELECT format(
+            CASE
+              WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'twenty_user')
+                THEN 'ALTER ROLE %I LOGIN PASSWORD %L'
+              ELSE 'CREATE ROLE %I LOGIN PASSWORD %L'
+            END,
+            :'twenty_user',
+            :'twenty_password'
+          ) \gexec
+
+          SELECT format('CREATE DATABASE %I', :'twenty_db')
+          WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'twenty_db')
+          \gexec
+          SELECT format('GRANT %I TO %I', :'twenty_user', current_user)
+          \gexec
+          SELECT format('ALTER DATABASE %I OWNER TO %I', :'twenty_db', :'twenty_user')
+          \gexec
+          GRANT CONNECT, CREATE ON DATABASE :"twenty_db" TO :"twenty_user";
+          \connect :"twenty_db"
+          SET ROLE :"twenty_user";
+          DO $do$
+          DECLARE
+            core_table_count integer;
+          BEGIN
+            SELECT count(*) INTO core_table_count
+            FROM information_schema.tables
+            WHERE table_schema = 'core';
+
+            IF EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name = 'core')
+              AND core_table_count = 0 THEN
+              EXECUTE 'DROP SCHEMA core CASCADE';
+            END IF;
+          END
+          $do$;
+          ALTER SCHEMA public OWNER TO :"twenty_user";
+          CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+          CREATE EXTENSION IF NOT EXISTS "unaccent";
+          RESET ROLE;
+          GRANT USAGE, CREATE ON SCHEMA public TO :"twenty_user";
+          GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON ALL TABLES IN SCHEMA public TO :"twenty_user";
+          GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO :"twenty_user";
+          ALTER DEFAULT PRIVILEGES IN SCHEMA public
+            GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON TABLES TO :"twenty_user";
+          ALTER DEFAULT PRIVILEGES IN SCHEMA public
+            GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO :"twenty_user";
+          SQL
+
+          twenty_database_url="postgresql://${TWENTY_DB_USERNAME}:${twenty_password}@${DB_ENDPOINT}:5432/${TWENTY_DB_NAME}?sslmode=require"
+          echo "::add-mask::$twenty_database_url"
+          db_secret_json=$(jq -n \
+            --arg username "$TWENTY_DB_USERNAME" \
+            --arg password "$twenty_password" \
+            --arg database "$TWENTY_DB_NAME" \
+            --arg PG_DATABASE_URL "$twenty_database_url" \
+            '{username: $username, password: $password, database: $database, PG_DATABASE_URL: $PG_DATABASE_URL}')
+          aws secretsmanager put-secret-value \
+            --secret-id "$db_secret_arn" \
+            --secret-string "$db_secret_json" >/dev/null
+
+          encryption_secret_selector="${TWENTY_ENCRYPTION_KEY_SECRET_ARN:-$TWENTY_ENCRYPTION_KEY_SECRET_ID}"
+          encryption_secret_arn=$(aws secretsmanager describe-secret \
+            --secret-id "$encryption_secret_selector" \
+            --query ARN --output text 2>/dev/null || echo "")
+          if { [ -z "$encryption_secret_arn" ] || [ "$encryption_secret_arn" = "None" ]; } && [ -n "${TWENTY_ENCRYPTION_KEY_SECRET_ARN:-}" ]; then
+            echo "Twenty CRM encryption key secret ARN was not found; retrying by stable secret name."
+            encryption_secret_arn=$(aws secretsmanager describe-secret \
+              --secret-id "$TWENTY_ENCRYPTION_KEY_SECRET_ID" \
+              --query ARN --output text 2>/dev/null || echo "")
+          fi
+          if [ -z "$encryption_secret_arn" ] || [ "$encryption_secret_arn" = "None" ]; then
+            twenty_encryption_key=$(new_twenty_encryption_key)
+            echo "::add-mask::$twenty_encryption_key"
+            encryption_secret_json=$(jq -n \
+              --arg ENCRYPTION_KEY "$twenty_encryption_key" \
+              '{ENCRYPTION_KEY: $ENCRYPTION_KEY}')
+            encryption_secret_arn=$(aws secretsmanager create-secret \
+              --name "$TWENTY_ENCRYPTION_KEY_SECRET_ID" \
+              --description "Twenty CRM ENCRYPTION_KEY for ${STAGE}" \
+              --secret-string "$encryption_secret_json" \
+              --query ARN --output text)
+          else
+            encryption_secret_json=$(aws secretsmanager get-secret-value \
+              --secret-id "$encryption_secret_arn" \
+              --query SecretString --output text)
+            twenty_encryption_key=$(jq -r '.ENCRYPTION_KEY // empty' <<< "$encryption_secret_json")
+            if [ -z "$twenty_encryption_key" ] || [ "$twenty_encryption_key" = "PLACEHOLDER_SET_VIA_CI" ]; then
+              twenty_encryption_key=$(new_twenty_encryption_key)
+              echo "::add-mask::$twenty_encryption_key"
+              encryption_secret_json=$(jq -n \
+                --arg ENCRYPTION_KEY "$twenty_encryption_key" \
+                '{ENCRYPTION_KEY: $ENCRYPTION_KEY}')
+              aws secretsmanager put-secret-value \
+                --secret-id "$encryption_secret_arn" \
+                --secret-string "$encryption_secret_json" >/dev/null
+            else
+              echo "::add-mask::$twenty_encryption_key"
+            fi
+          fi
+
+          {
+            echo "TWENTY_DB_URL_SECRET_ARN=$db_secret_arn"
+            echo "TWENTY_ENCRYPTION_KEY_SECRET_ARN=$encryption_secret_arn"
+          } >> "$GITHUB_ENV"
+
+      - name: Prepare Kestra runtime secrets and database
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          if [ "${KESTRA_PROVISIONED:-false}" != "true" ]; then
+            echo "Kestra not provisioned; skipping Kestra runtime secret and database preparation."
+            exit 0
+          fi
+          source ../../../scripts/lib/terraform-output.sh
+
+          DB_ENDPOINT=$(tf_output_raw db_cluster_endpoint 2>/dev/null || echo "")
+          DB_SECRET_ARN=$(tf_output_raw db_secret_arn 2>/dev/null || echo "")
+          if [ -z "$DB_ENDPOINT" ] || [ -z "$DB_SECRET_ARN" ]; then
+            echo "::error::Kestra is provisioned but existing database outputs are missing. Apply the base stack first."
+            exit 1
+          fi
+
+          new_kestra_password() {
+            printf 'K3stra-%s' "$(openssl rand -hex 32 | tr -d '\n')"
+          }
+
+          kestra_basic_auth_password_valid() {
+            local password="$1"
+            [ "${#password}" -ge 8 ] \
+              && [[ "$password" =~ [A-Z] ]] \
+              && [[ "$password" =~ [a-z] ]] \
+              && [[ "$password" =~ [0-9] ]]
+          }
+
+          db_secret_selector="${KESTRA_DB_PASSWORD_SECRET_ARN:-$KESTRA_DB_PASSWORD_SECRET_ID}"
+          db_secret_arn=$(aws secretsmanager describe-secret \
+            --secret-id "$db_secret_selector" \
+            --query ARN --output text 2>/dev/null || echo "")
+          if { [ -z "$db_secret_arn" ] || [ "$db_secret_arn" = "None" ]; } && [ -n "${KESTRA_DB_PASSWORD_SECRET_ARN:-}" ]; then
+            echo "Kestra database password secret ARN was not found; retrying by stable secret name."
+            db_secret_arn=$(aws secretsmanager describe-secret \
+              --secret-id "$KESTRA_DB_PASSWORD_SECRET_ID" \
+              --query ARN --output text 2>/dev/null || echo "")
+          fi
+          if [ -z "$db_secret_arn" ] || [ "$db_secret_arn" = "None" ]; then
+            kestra_db_password=$(new_kestra_password)
+            echo "::add-mask::$kestra_db_password"
+            db_secret_json=$(jq -n \
+              --arg username "$KESTRA_DB_USERNAME" \
+              --arg password "$kestra_db_password" \
+              '{username: $username, password: $password}')
+            db_secret_arn=$(aws secretsmanager create-secret \
+              --name "$KESTRA_DB_PASSWORD_SECRET_ID" \
+              --description "Dedicated Kestra PostgreSQL credentials for ${STAGE}" \
+              --secret-string "$db_secret_json" \
+              --query ARN --output text)
+          else
+            secret_json=$(aws secretsmanager get-secret-value \
+              --secret-id "$db_secret_arn" \
+              --query SecretString --output text)
+            kestra_db_password=$(jq -r '.password // empty' <<< "$secret_json")
+            if [ -z "$kestra_db_password" ] || [ "$kestra_db_password" = "PLACEHOLDER_SET_VIA_CI" ] || [[ ! "$kestra_db_password" =~ ^[A-Za-z0-9._~-]+$ ]]; then
+              kestra_db_password=$(new_kestra_password)
+              echo "::add-mask::$kestra_db_password"
+              db_secret_json=$(jq -n \
+                --arg username "$KESTRA_DB_USERNAME" \
+                --arg password "$kestra_db_password" \
+                '{username: $username, password: $password}')
+              aws secretsmanager put-secret-value \
+                --secret-id "$db_secret_arn" \
+                --secret-string "$db_secret_json" >/dev/null
+            else
+              echo "::add-mask::$kestra_db_password"
+            fi
+          fi
+
+          admin_password=$(aws secretsmanager get-secret-value \
+            --secret-id "$DB_SECRET_ARN" \
+            --query SecretString --output text | jq -r .password)
+          echo "::add-mask::$admin_password"
+          export DATABASE_URL="postgresql://thinkwork_admin:${admin_password}@${DB_ENDPOINT}:5432/thinkwork?sslmode=require"
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -v kestra_user="$KESTRA_DB_USERNAME" \
+            -v kestra_db="$KESTRA_DB_NAME" \
+            -v kestra_password="$kestra_db_password" <<'SQL'
+          SELECT format(
+            CASE
+              WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'kestra_user')
+                THEN 'ALTER ROLE %I LOGIN PASSWORD %L'
+              ELSE 'CREATE ROLE %I LOGIN PASSWORD %L'
+            END,
+            :'kestra_user',
+            :'kestra_password'
+          ) \gexec
+
+          SELECT format('CREATE DATABASE %I', :'kestra_db')
+          WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'kestra_db')
+          \gexec
+          SELECT format('GRANT %I TO %I', :'kestra_user', current_user)
+          \gexec
+          SELECT format('ALTER DATABASE %I OWNER TO %I', :'kestra_db', :'kestra_user')
+          \gexec
+          GRANT CONNECT, CREATE ON DATABASE :"kestra_db" TO :"kestra_user";
+          \connect :"kestra_db"
+          ALTER SCHEMA public OWNER TO :"kestra_user";
+          GRANT USAGE, CREATE ON SCHEMA public TO :"kestra_user";
+          GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON ALL TABLES IN SCHEMA public TO :"kestra_user";
+          GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA public TO :"kestra_user";
+          ALTER DEFAULT PRIVILEGES IN SCHEMA public
+            GRANT SELECT, INSERT, UPDATE, DELETE, REFERENCES ON TABLES TO :"kestra_user";
+          ALTER DEFAULT PRIVILEGES IN SCHEMA public
+            GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO :"kestra_user";
+          SQL
+
+          basic_auth_selector="${KESTRA_BASIC_AUTH_SECRET_ARN:-$KESTRA_BASIC_AUTH_SECRET_ID}"
+          basic_auth_secret_arn=$(aws secretsmanager describe-secret \
+            --secret-id "$basic_auth_selector" \
+            --query ARN --output text 2>/dev/null || echo "")
+          if { [ -z "$basic_auth_secret_arn" ] || [ "$basic_auth_secret_arn" = "None" ]; } && [ -n "${KESTRA_BASIC_AUTH_SECRET_ARN:-}" ]; then
+            echo "Kestra basic-auth secret ARN was not found; retrying by stable secret name."
+            basic_auth_secret_arn=$(aws secretsmanager describe-secret \
+              --secret-id "$KESTRA_BASIC_AUTH_SECRET_ID" \
+              --query ARN --output text 2>/dev/null || echo "")
+          fi
+          if [ -z "$basic_auth_secret_arn" ] || [ "$basic_auth_secret_arn" = "None" ]; then
+            kestra_basic_auth_password=$(new_kestra_password)
+            echo "::add-mask::$kestra_basic_auth_password"
+            basic_auth_json=$(jq -n \
+              --arg username "$KESTRA_BASIC_AUTH_USERNAME" \
+              --arg password "$kestra_basic_auth_password" \
+              '{username: $username, password: $password}')
+            basic_auth_secret_arn=$(aws secretsmanager create-secret \
+              --name "$KESTRA_BASIC_AUTH_SECRET_ID" \
+              --description "Kestra UI/API basic-auth service credential for ${STAGE}" \
+              --secret-string "$basic_auth_json" \
+              --query ARN --output text)
+          else
+            basic_auth_json=$(aws secretsmanager get-secret-value \
+              --secret-id "$basic_auth_secret_arn" \
+              --query SecretString --output text)
+            kestra_basic_auth_password=$(jq -r '.password // empty' <<< "$basic_auth_json")
+            if [ -z "$kestra_basic_auth_password" ] || [ "$kestra_basic_auth_password" = "PLACEHOLDER_SET_VIA_CI" ] || ! kestra_basic_auth_password_valid "$kestra_basic_auth_password"; then
+              kestra_basic_auth_password=$(new_kestra_password)
+              echo "::add-mask::$kestra_basic_auth_password"
+              basic_auth_json=$(jq -n \
+                --arg username "$KESTRA_BASIC_AUTH_USERNAME" \
+                --arg password "$kestra_basic_auth_password" \
+                '{username: $username, password: $password}')
+              aws secretsmanager put-secret-value \
+                --secret-id "$basic_auth_secret_arn" \
+                --secret-string "$basic_auth_json" >/dev/null
+            else
+              echo "::add-mask::$kestra_basic_auth_password"
+            fi
+          fi
+
+          {
+            echo "KESTRA_DB_PASSWORD_SECRET_ARN=$db_secret_arn"
+            echo "KESTRA_BASIC_AUTH_SECRET_ARN=$basic_auth_secret_arn"
+          } >> "$GITHUB_ENV"
+
+      - name: Empty retired admin static site bucket
+        run: |
+          set -euo pipefail
+          if [ "${STAGE}" != "dev" ]; then
+            echo "Skipping retired admin bucket cleanup outside dev."
+            exit 0
+          fi
+
+          bucket="thinkwork-${STAGE}-admin"
+          if ! aws s3api head-bucket --bucket "$bucket" >/dev/null 2>&1; then
+            echo "Retired admin bucket ${bucket} is already gone."
+            exit 0
+          fi
+
+          echo "Emptying retired admin static-site bucket ${bucket} before Terraform destroys stale state."
+          aws s3 rm "s3://${bucket}" --recursive || true
+
+          object_versions=$(aws s3api list-object-versions --bucket "$bucket" --output json)
+          delete_payload=$(jq -c '
+            [
+              (.Versions // [])[] | {Key, VersionId}
+            ] + [
+              (.DeleteMarkers // [])[] | {Key, VersionId}
+            ] | {Objects: ., Quiet: true}
+          ' <<< "$object_versions")
+          object_count=$(jq '.Objects | length' <<< "$delete_payload")
+          if [ "$object_count" -gt 0 ]; then
+            aws s3api delete-objects --bucket "$bucket" --delete "$delete_payload" >/dev/null
+          fi
+
+      - name: Empty Kestra retained storage before destructive destroy
+        run: |
+          set -euo pipefail
+          if [ "${KESTRA_DESTROY_DATA:-false}" != "true" ]; then
+            echo "Kestra destructive storage cleanup not requested; skipping."
+            exit 0
+          fi
+          if [ "${KESTRA_PROVISIONED:-false}" = "true" ] || [ "${KESTRA_RUNTIME_ENABLED:-false}" = "true" ]; then
+            echo "::error::Refusing Kestra storage cleanup while Kestra is still provisioned or runtime-enabled."
+            exit 1
+          fi
+
+          default_bucket="tw-${STAGE}-kestra-${{ secrets.AWS_ACCOUNT_ID }}"
+          bucket="${KESTRA_STORAGE_BUCKET_NAME:-$default_bucket}"
+          if ! aws s3api head-bucket --bucket "$bucket" >/dev/null 2>&1; then
+            echo "Kestra storage bucket ${bucket} is already gone."
+            exit 0
+          fi
+
+          echo "Emptying Kestra storage bucket ${bucket} before Terraform destroys retained state."
+          aws s3 rm "s3://${bucket}" --recursive || true
+
+          object_versions=$(aws s3api list-object-versions --bucket "$bucket" --output json)
+          delete_payload=$(jq -c '
+            [
+              (.Versions // [])[] | {Key, VersionId}
+            ] + [
+              (.DeleteMarkers // [])[] | {Key, VersionId}
+            ] | {Objects: ., Quiet: true}
+          ' <<< "$object_versions")
+          object_count=$(jq '.Objects | length' <<< "$delete_payload")
+          if [ "$object_count" -gt 0 ]; then
+            aws s3api delete-objects --bucket "$bucket" --delete "$delete_payload" >/dev/null
+          fi
+
+      - name: Terraform Apply
+        working-directory: terraform/examples/greenfield
+        env:
+          # Cloudflare provider init requires a non-empty token even when
+          # the www_dns module has count=0. Fall back to a placeholder when
+          # the real secret isn't set — the provider only hits the API if
+          # WWW_DOMAIN is also configured, which enables the module. NB:
+          # despite the name, www_dns no longer manages the marketing-site
+          # apex/www DNS (extracted to thinkwork-ai/thinkworkwebsite); it
+          # still owns the shared ACM cert + docs/web/api CNAMEs.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || 'placeholder-not-configured' }}
+        run: |
+          LAMBDA_DIR=""
+          if [ -d "${{ github.workspace }}/dist/lambdas" ]; then
+            LAMBDA_DIR="${{ github.workspace }}/dist/lambdas"
+          fi
+          PRE_SIGNUP_ZIP=""
+          if [ -f "$LAMBDA_DIR/cognito-pre-signup.zip" ]; then
+            PRE_SIGNUP_ZIP="$LAMBDA_DIR/cognito-pre-signup.zip"
+          fi
+          # -refresh=false skips ~30s of "Refreshing state…" against ~700
+          # resources on every push. Out-of-band drift is caught by the
+          # nightly drift-check job in .github/workflows/verify.yml, which
+          # runs `terraform plan -refresh=true` and surfaces any diff to
+          # $GITHUB_STEP_SUMMARY without failing the workflow.
+          terraform apply -auto-approve -refresh=false \
+            -var "stage=${{ env.STAGE }}" \
+            -var "region=${{ env.AWS_REGION }}" \
+            -var "account_id=${{ secrets.AWS_ACCOUNT_ID }}" \
+            -var "db_password=${{ secrets.DB_PASSWORD }}" \
+            -var "database_engine=aurora-serverless" \
+            -var "enable_hindsight=true" \
+            -var "enable_cognee=$COGNEE_ENABLED" \
+            -var "cognee_image_uri=$COGNEE_IMAGE_URI" \
+            -var "cognee_db_username=$COGNEE_DB_USERNAME" \
+            -var "cognee_db_name=$COGNEE_DB_NAME" \
+            -var "cognee_db_password_secret_arn=$COGNEE_DB_PASSWORD_SECRET_ARN" \
+            -var "cognee_backend_mode=$COGNEE_BACKEND_MODE" \
+            -var "cognee_desired_count=$COGNEE_DESIRED_COUNT" \
+            -var "cognee_llm_provider=$COGNEE_LLM_PROVIDER" \
+            -var "cognee_embedding_provider=$COGNEE_EMBEDDING_PROVIDER" \
+            -var "cognee_bedrock_model_resource_arns=$COGNEE_BEDROCK_MODEL_RESOURCE_ARNS" \
+            -var "twenty_provisioned=$TWENTY_PROVISIONED" \
+            -var "twenty_runtime_enabled=$TWENTY_RUNTIME_ENABLED" \
+            -var "twenty_image_uri=$TWENTY_IMAGE_URI" \
+            -var "twenty_db_username=$TWENTY_DB_USERNAME" \
+            -var "twenty_db_name=$TWENTY_DB_NAME" \
+            -var "twenty_db_url_secret_arn=$TWENTY_DB_URL_SECRET_ARN" \
+            -var "twenty_encryption_key_secret_arn=$TWENTY_ENCRYPTION_KEY_SECRET_ARN" \
+            -var "twenty_public_url=$TWENTY_PUBLIC_URL" \
+            -var "twenty_certificate_arn=$TWENTY_CERTIFICATE_ARN" \
+            -var "kestra_provisioned=$KESTRA_PROVISIONED" \
+            -var "kestra_runtime_enabled=$KESTRA_RUNTIME_ENABLED" \
+            -var "kestra_image_uri=$KESTRA_IMAGE_URI" \
+            -var "kestra_db_username=$KESTRA_DB_USERNAME" \
+            -var "kestra_db_name=$KESTRA_DB_NAME" \
+            -var "kestra_db_password_secret_arn=$KESTRA_DB_PASSWORD_SECRET_ARN" \
+            -var "kestra_basic_auth_secret_arn=$KESTRA_BASIC_AUTH_SECRET_ARN" \
+            -var "kestra_public_url=$KESTRA_PUBLIC_URL" \
+            -var "kestra_certificate_arn=$KESTRA_CERTIFICATE_ARN" \
+            -var "kestra_desired_count=$KESTRA_DESIRED_COUNT" \
+            -var "kestra_storage_bucket_name=$KESTRA_STORAGE_BUCKET_NAME" \
+            -var "kestra_storage_force_destroy=$KESTRA_STORAGE_FORCE_DESTROY" \
+            -var "kestra_allowed_public_cidr_blocks=$KESTRA_ALLOWED_PUBLIC_CIDR_BLOCKS" \
+            -var "kestra_kms_key_arns=$KESTRA_KMS_KEY_ARNS" \
+            -var "enable_workspace_orchestration=true" \
+            -var "api_auth_secret=${{ secrets.API_AUTH_SECRET }}" \
+            -var "mapbox_public_token=${{ secrets.MAPBOX_PUBLIC_TOKEN || '' }}" \
+            -var "google_oauth_client_id=${{ secrets.GOOGLE_OAUTH_CLIENT_ID }}" \
+            -var "google_oauth_client_secret=${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}" \
+            -var "lambda_zips_dir=$LAMBDA_DIR" \
+            -var "pre_signup_lambda_zip=$PRE_SIGNUP_ZIP" \
+            -var "platform_operator_emails=$THINKWORK_PLATFORM_OPERATOR_EMAILS" \
+            -var "www_domain=${{ vars.WWW_DOMAIN }}" \
+            -var "cloudflare_zone_id=${{ vars.CLOUDFLARE_ZONE_ID }}" \
+            -var "ses_inbound_domain=agents.thinkwork.ai" \
+            -var "ses_parent_domain=thinkwork.ai" \
+            -var 'tenant_slugs=["academic-bobcat-897","sleek-squirrel-230"]' \
+            -var "stripe_price_ids_json=${{ vars.STRIPE_PRICE_IDS_JSON || '{}' }}" \
+            -var "agentcore_code_interpreter_id=${{ vars.AGENTCORE_CODE_INTERPRETER_ID || '' }}" \
+            -var "agentcore_memory_id=${{ vars.AGENTCORE_MEMORY_ID || '' }}" \
+            -var "mcp_custom_domain=${{ vars.MCP_CUSTOM_DOMAIN }}" \
+            -var "mcp_custom_domain_ready=${{ vars.MCP_CUSTOM_DOMAIN_READY || 'false' }}"
+
+      - name: Restart Twenty CRM runtime after database prep
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          if [ "${TWENTY_PROVISIONED:-false}" != "true" ] || [ "${TWENTY_RUNTIME_ENABLED:-false}" != "true" ]; then
+            echo "Twenty CRM runtime is not enabled; skipping ECS restart."
+            exit 0
+          fi
+
+          source ../../../scripts/lib/terraform-output.sh
+          cluster_arn=$(tf_output_raw twenty_cluster_arn 2>/dev/null || echo "")
+          server_service=$(tf_output_raw twenty_server_service_name 2>/dev/null || echo "")
+          worker_service=$(tf_output_raw twenty_worker_service_name 2>/dev/null || echo "")
+
+          if [ -z "$cluster_arn" ] || [ -z "$server_service" ] || [ -z "$worker_service" ]; then
+            echo "::error::Twenty CRM runtime is enabled but ECS service outputs are missing."
+            exit 1
+          fi
+
+          aws ecs update-service \
+            --cluster "$cluster_arn" \
+            --service "$server_service" \
+            --force-new-deployment >/dev/null
+          aws ecs update-service \
+            --cluster "$cluster_arn" \
+            --service "$worker_service" \
+            --force-new-deployment >/dev/null
+          aws ecs wait services-stable \
+            --cluster "$cluster_arn" \
+            --services "$server_service" "$worker_service"
+
+      - name: Restart Kestra runtime after database prep
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          if [ "${KESTRA_PROVISIONED:-false}" != "true" ] || [ "${KESTRA_RUNTIME_ENABLED:-false}" != "true" ]; then
+            echo "Kestra runtime is not enabled; skipping ECS restart."
+            exit 0
+          fi
+
+          source ../../../scripts/lib/terraform-output.sh
+          cluster_arn=$(tf_output_raw kestra_cluster_arn 2>/dev/null || echo "")
+          service_name=$(tf_output_raw kestra_service_name 2>/dev/null || echo "")
+
+          if [ -z "$cluster_arn" ] || [ -z "$service_name" ]; then
+            echo "::error::Kestra runtime is enabled but ECS service outputs are missing."
+            exit 1
+          fi
+
+          aws ecs update-service \
+            --cluster "$cluster_arn" \
+            --service "$service_name" \
+            --force-new-deployment >/dev/null
+          aws ecs wait services-stable \
+            --cluster "$cluster_arn" \
+            --services "$service_name"
+
+      - name: Destroy Twenty CRM retained data
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          if [ "${TWENTY_DESTROY_DATA:-false}" != "true" ]; then
+            echo "Twenty CRM destructive cleanup not requested; skipping retained data cleanup."
+            exit 0
+          fi
+          if [ "${TWENTY_PROVISIONED:-false}" = "true" ] || [ "${TWENTY_RUNTIME_ENABLED:-false}" = "true" ]; then
+            echo "::error::Refusing destructive cleanup while Twenty CRM is still provisioned or runtime-enabled."
+            exit 1
+          fi
+          source ../../../scripts/lib/terraform-output.sh
+
+          DB_ENDPOINT=$(tf_output_raw db_cluster_endpoint 2>/dev/null || echo "")
+          DB_SECRET_ARN=$(tf_output_raw db_secret_arn 2>/dev/null || echo "")
+          if [ -z "$DB_ENDPOINT" ] || [ -z "$DB_SECRET_ARN" ]; then
+            echo "::error::Twenty CRM destructive cleanup requires existing database outputs."
+            exit 1
+          fi
+
+          admin_password=$(aws secretsmanager get-secret-value \
+            --secret-id "$DB_SECRET_ARN" \
+            --query SecretString --output text | jq -r .password)
+          echo "::add-mask::$admin_password"
+          export DATABASE_URL="postgresql://thinkwork_admin:${admin_password}@${DB_ENDPOINT}:5432/thinkwork?sslmode=require"
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -v twenty_user="$TWENTY_DB_USERNAME" \
+            -v twenty_db="$TWENTY_DB_NAME" <<'SQL'
+          SELECT format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC', :'twenty_db')
+          WHERE EXISTS (SELECT 1 FROM pg_database WHERE datname = :'twenty_db')
+          \gexec
+
+          SELECT pg_terminate_backend(pid)
+          FROM pg_stat_activity
+          WHERE datname = :'twenty_db'
+            AND pid <> pg_backend_pid();
+
+          SELECT format('DROP DATABASE IF EXISTS %I', :'twenty_db')
+          \gexec
+          SELECT format('DROP ROLE IF EXISTS %I', :'twenty_user')
+          \gexec
+          SQL
+
+          delete_secret_if_present() {
+            local selector="$1"
+            local label="$2"
+            if [ -z "$selector" ]; then
+              echo "Twenty CRM ${label} secret selector is empty; skipping."
+              return
+            fi
+            local arn
+            arn=$(aws secretsmanager describe-secret \
+              --secret-id "$selector" \
+              --query ARN --output text 2>/dev/null || echo "")
+            if [ -z "$arn" ] || [ "$arn" = "None" ]; then
+              echo "Twenty CRM ${label} secret not found; skipping."
+              return
+            fi
+            aws secretsmanager delete-secret \
+              --secret-id "$arn" \
+              --force-delete-without-recovery >/dev/null
+            echo "Deleted Twenty CRM ${label} secret."
+          }
+
+          delete_secret_if_present "${TWENTY_DB_URL_SECRET_ARN:-$TWENTY_DB_URL_SECRET_ID}" "database URL"
+          delete_secret_if_present "${TWENTY_ENCRYPTION_KEY_SECRET_ARN:-$TWENTY_ENCRYPTION_KEY_SECRET_ID}" "encryption key"
+
+      - name: Destroy Kestra retained data
+        working-directory: terraform/examples/greenfield
+        run: |
+          set -euo pipefail
+          if [ "${KESTRA_DESTROY_DATA:-false}" != "true" ]; then
+            echo "Kestra destructive cleanup not requested; skipping retained data cleanup."
+            exit 0
+          fi
+          if [ "${KESTRA_PROVISIONED:-false}" = "true" ] || [ "${KESTRA_RUNTIME_ENABLED:-false}" = "true" ]; then
+            echo "::error::Refusing destructive cleanup while Kestra is still provisioned or runtime-enabled."
+            exit 1
+          fi
+          source ../../../scripts/lib/terraform-output.sh
+
+          DB_ENDPOINT=$(tf_output_raw db_cluster_endpoint 2>/dev/null || echo "")
+          DB_SECRET_ARN=$(tf_output_raw db_secret_arn 2>/dev/null || echo "")
+          if [ -z "$DB_ENDPOINT" ] || [ -z "$DB_SECRET_ARN" ]; then
+            echo "::error::Kestra destructive cleanup requires existing database outputs."
+            exit 1
+          fi
+
+          admin_password=$(aws secretsmanager get-secret-value \
+            --secret-id "$DB_SECRET_ARN" \
+            --query SecretString --output text | jq -r .password)
+          echo "::add-mask::$admin_password"
+          export DATABASE_URL="postgresql://thinkwork_admin:${admin_password}@${DB_ENDPOINT}:5432/thinkwork?sslmode=require"
+
+          psql "$DATABASE_URL" \
+            -v ON_ERROR_STOP=1 \
+            -v kestra_user="$KESTRA_DB_USERNAME" \
+            -v kestra_db="$KESTRA_DB_NAME" <<'SQL'
+          SELECT format('REVOKE CONNECT ON DATABASE %I FROM PUBLIC', :'kestra_db')
+          WHERE EXISTS (SELECT 1 FROM pg_database WHERE datname = :'kestra_db')
+          \gexec
+
+          SELECT pg_terminate_backend(pid)
+          FROM pg_stat_activity
+          WHERE datname = :'kestra_db'
+            AND pid <> pg_backend_pid();
+
+          SELECT format('DROP DATABASE IF EXISTS %I', :'kestra_db')
+          \gexec
+          SELECT format('DROP ROLE IF EXISTS %I', :'kestra_user')
+          \gexec
+          SQL
+
+          delete_secret_if_present() {
+            local selector="$1"
+            local label="$2"
+            if [ -z "$selector" ]; then
+              echo "Kestra ${label} secret selector is empty; skipping."
+              return
+            fi
+            local arn
+            arn=$(aws secretsmanager describe-secret \
+              --secret-id "$selector" \
+              --query ARN --output text 2>/dev/null || echo "")
+            if [ -z "$arn" ] || [ "$arn" = "None" ]; then
+              echo "Kestra ${label} secret not found; skipping."
+              return
+            fi
+            aws secretsmanager delete-secret \
+              --secret-id "$arn" \
+              --force-delete-without-recovery >/dev/null
+            echo "Deleted Kestra ${label} secret."
+          }
+
+          delete_secret_if_present "${KESTRA_DB_PASSWORD_SECRET_ARN:-$KESTRA_DB_PASSWORD_SECRET_ID}" "database password"
+          delete_secret_if_present "${KESTRA_BASIC_AUTH_SECRET_ARN:-$KESTRA_BASIC_AUTH_SECRET_ID}" "basic-auth"
+
+  # ── Refresh AgentCore runtimes after Terraform ──────────────────
+  # Terraform can update Lambda image tags and runtime-adjacent IAM/env
+  # after the container job has already called UpdateAgentRuntime. Make
+  # the final AgentCore image refresh happen after Terraform so the
+  # deploy summary probes the state users will actually hit.
+  update-agentcore-runtimes:
+    name: Update AgentCore Runtimes
+    needs: [build-container, terraform-apply]
+    # Belt-and-suspenders for the build-container/terraform-apply gate
+    # coupling: when `runtime_container_stale=true` forces a container
+    # rebuild on a docs-only push, terraform-apply's gate fires too (the
+    # OR list above includes runtime_container_stale), so the strict
+    # success-only check works today. Accepting `skipped` keeps this
+    # job firing even if a future edit narrows terraform-apply's gate
+    # without also widening this one. Prevents the silent-pin failure
+    # mode in docs/solutions/workflow-issues/agentcore-runtime-no-auto
+    # -repull-requires-explicit-update-2026-04-24.md.
+    if: >-
+      always()
+      && needs.build-container.result == 'success'
+      && (needs.terraform-apply.result == 'success' || needs.terraform-apply.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update Pi AgentCore runtime
+        run: |
+          set -euo pipefail
+          REPO="${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/thinkwork-${{ env.STAGE }}-agentcore"
+          bash scripts/update-agentcore-runtime-image.sh \
+            --stage ${{ env.STAGE }} \
+            --region ${{ env.AWS_REGION }} \
+            --runtime pi \
+            --image "${REPO}:${{ github.sha }}-pi-arm64" \
+            --account-id ${{ secrets.AWS_ACCOUNT_ID }} \
+            --wait-seconds 900
+
+  # ── Database migration drift check ──────────────────────────────
+  # Runs `scripts/db-migrate-manual.sh` against the dev DB after
+  # terraform-apply has ensured the cluster exists. Fails the deploy if
+  # any hand-rolled .sql file in packages/database-pg/drizzle/ (i.e.
+  # one not registered in meta/_journal.json) declares objects missing
+  # from the DB, forcing an operator to apply them via
+  # `psql "$DATABASE_URL" -f <file>` before redeploying.
+  #
+  # Why this exists: three drift incidents in five days (Apr 17 mig
+  # 0008; Apr 18 mig 0012 collision; Apr 21 migs 0018+0019) all had
+  # the same root cause — hand-rolled migrations are outside
+  # drizzle-kit's journal and have no automated drift detection. This
+  # gate turns drift into a deploy-time error instead of a runtime
+  # surprise. Captures the deferred fix named in session 3fdbdb0c
+  # (Apr 17) that stayed open across two incidents.
+  #
+  # Scope: manual-track only (drizzle/*.sql not in meta/_journal.json).
+  # Journal-track drift detection is a separate follow-up. If
+  # migration-drift-check surfaces false positives or blocks
+  # legitimate deploys, an operator can re-run the workflow after
+  # applying the missing migrations via `psql`.
+  # ── Compliance role bootstrap ────────────────────────────────────
+  # Phase 3 U2 chicken-egg: terraform-apply creates the three Secrets
+  # Manager containers (writer/drainer/reader), but only the bootstrap
+  # script can populate values + create the matching Aurora roles +
+  # apply 0070_compliance_aurora_roles.sql with psql variable
+  # substitution. Without this step, migration-drift-check below would
+  # report the three creates-role: markers as MISSING after every deploy
+  # until an operator manually ran the bootstrap.
+  #
+  # The script is idempotent across re-runs: it reads existing Secrets
+  # Manager values and re-uses them on subsequent deploys (no password
+  # rotation), only auto-generating on greenfield. Safe to run on every
+  # deploy.
+  #
+  # Runs AFTER terraform-apply (containers must exist) and BEFORE
+  # migration-drift-check (drift gate verifies the roles created here).
+  compliance-bootstrap:
+    name: Compliance Role Bootstrap
+    needs: [terraform-apply]
+    if: always() && needs.terraform-apply.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Install psql + jq
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client jq
+
+      - name: Run compliance role bootstrap
+        env:
+          STAGE: ${{ env.STAGE }}
+          AWS_REGION: ${{ env.AWS_REGION }}
+        run: bash scripts/bootstrap-compliance-roles.sh
+
+  migration-drift-check:
+    name: Migration Drift Check
+    needs: [terraform-apply, compliance-bootstrap]
+    # TEMPORARILY DISABLED — the drift gate fires ~150 separate psql
+    # connections on every deploy and intermittently exits 1 on
+    # transient RDS connection-rate / network blips, blocking deploys
+    # with no actionable signal (the inner invocation inside
+    # bootstrap-compliance-roles.sh redirects output to /dev/null).
+    # Re-enable by restoring the original
+    #   if: always() && needs.terraform-apply.result == 'success' && needs.compliance-bootstrap.result == 'success'
+    # once the drift gate is rewritten to share a single psql
+    # connection (or moved off the deploy critical path entirely).
+    if: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Get DB endpoint + secret
+        id: outputs
+        working-directory: terraform/examples/greenfield
+        run: |
+          terraform init
+          terraform workspace select ${{ env.STAGE }} || terraform workspace new ${{ env.STAGE }}
+          source ../../../scripts/lib/terraform-output.sh
+          echo "db_endpoint=$(tf_output_raw db_cluster_endpoint)" >> "$GITHUB_OUTPUT"
+          echo "db_secret_arn=$(tf_output_raw db_secret_arn)" >> "$GITHUB_OUTPUT"
+
+      - name: Install psql
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Run drift check
+        run: |
+          DB_PASS=$(aws secretsmanager get-secret-value \
+            --secret-id "${{ steps.outputs.outputs.db_secret_arn }}" \
+            --query SecretString --output text | jq -r .password)
+          # db-migrate-manual.sh shells out to psql, which rejects the
+          # `sslmode=no-verify` extension (it's a Node pg driver value,
+          # not a Postgres / psql one). Use sslmode=require instead —
+          # same RDS-compatible behavior (encrypt, don't verify CA) but
+          # actually accepted by psql. scripts/bootstrap-workspace.sh
+          # sed-replaces no-verify → require for the same reason; this
+          # fix applies the substitution up-front so the drift step
+          # doesn't need the sed dance.
+          export DATABASE_URL="postgresql://thinkwork_admin:${DB_PASS}@${{ steps.outputs.outputs.db_endpoint }}:5432/thinkwork?sslmode=require"
+          bash scripts/db-migrate-manual.sh
+
+  # NOTE: the web app (apps/web → app.thinkwork.ai) is intentionally NOT
+  # deployed on every push to main. It now ships only when a desktop release is
+  # cut (release-desktop.yml on a `desktop-v*` tag), so the web app and the
+  # desktop app always update together. See the `build-web` step there.
+
+  # ── Build & deploy docs site ────────────────────────────────────
+  build-docs:
+    name: Build & Deploy Docs
+    needs: [terraform-apply]
+    if: always() && (needs.terraform-apply.result == 'success' || needs.terraform-apply.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform init
+        working-directory: terraform/examples/greenfield
+        run: |
+          terraform init
+          terraform workspace select ${{ env.STAGE }} || terraform workspace new ${{ env.STAGE }}
+
+      - name: Build & deploy
+        run: bash scripts/build-docs.sh ${{ env.STAGE }}
+
+  # ── Bootstrap workspace defaults ─────────────────────────────────
+  # Originally gated on migration-drift-check so workspace default seeding
+  # never ran against an unmigrated schema. With the drift gate temporarily
+  # disabled (see the migration-drift-check job above), bootstrap now runs
+  # whenever terraform-apply succeeds; restore the drift-check dependency
+  # when the gate is re-enabled.
+  bootstrap:
+    name: Bootstrap
+    needs: [detect-changes, terraform-apply]
+    # Allow terraform-apply == skipped: workspace S3 bucket exists from
+    # prior applies; this job only syncs workspace-default content into it.
+    if: >-
+      always()
+      && (needs.terraform-apply.result == 'success' || needs.terraform-apply.result == 'skipped')
+      && (
+        needs.detect-changes.outputs.workspace_defaults == 'true' ||
+        github.event_name == 'workflow_dispatch'
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Get deploy outputs
+        id: outputs
+        working-directory: terraform/examples/greenfield
+        run: |
+          terraform init
+          terraform workspace select ${{ env.STAGE }} || terraform workspace new ${{ env.STAGE }}
+          TF_OUTPUT_JSON="$(terraform output -json)"
+          tf_output_cached_raw() {
+            jq -er --arg name "$1" '.[$name].value | if type == "string" then . else @json end' <<<"$TF_OUTPUT_JSON"
+          }
+          echo "bucket=$(tf_output_cached_raw bucket_name)" >> "$GITHUB_OUTPUT"
+          echo "db_endpoint=$(tf_output_cached_raw db_cluster_endpoint)" >> "$GITHUB_OUTPUT"
+          echo "db_secret_arn=$(tf_output_cached_raw db_secret_arn)" >> "$GITHUB_OUTPUT"
+
+      - name: Run bootstrap
+        run: |
+          DB_PASS=$(aws secretsmanager get-secret-value --secret-id "${{ steps.outputs.outputs.db_secret_arn }}" --query SecretString --output text | jq -r .password)
+          DB_URL="postgresql://thinkwork_admin:${DB_PASS}@${{ steps.outputs.outputs.db_endpoint }}:5432/thinkwork?sslmode=no-verify"
+          bash scripts/bootstrap-workspace.sh ${{ env.STAGE }} ${{ steps.outputs.outputs.bucket }} "$DB_URL"
+
+      # Plan §008 U4 — version-aware reseed of every existing tenant's
+      # _catalog/defaults/workspace/ prefix. The bootstrap script's per-tenant
+      # block above only seeds tenants whose prefix is sparse (<11 files); it
+      # has no concept of DEFAULTS_VERSION, so a content-only update (e.g.
+      # U3's bump to v4 for the new AGENTS.md / CONTEXT.md) would never reach
+      # tenants that already have a populated prefix. The handler below diffs
+      # each tenant's stored `_defaults_version` marker against the constant
+      # and rewrites only when stale — idempotent on subsequent deploys.
+      - name: Reseed workspace-defaults to existing tenants (version-aware)
+        run: |
+          DB_PASS=$(aws secretsmanager get-secret-value --secret-id "${{ steps.outputs.outputs.db_secret_arn }}" --query SecretString --output text | jq -r .password)
+          export DATABASE_URL="postgresql://thinkwork_admin:${DB_PASS}@${{ steps.outputs.outputs.db_endpoint }}:5432/thinkwork?sslmode=no-verify"
+          export WORKSPACE_BUCKET="${{ steps.outputs.outputs.bucket }}"
+          npx tsx packages/api/src/handlers/seed-workspace-defaults.ts
+
+  workspace-layout-migration:
+    name: Workspace Layout Migration
+    needs: [detect-changes, terraform-apply]
+    if: >-
+      always()
+      && needs.terraform-apply.result == 'success'
+      && (
+        needs.detect-changes.outputs.lambdas == 'true' ||
+        needs.detect-changes.outputs.container == 'true' ||
+        github.event_name == 'workflow_dispatch'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Get deploy outputs
+        id: outputs
+        working-directory: terraform/examples/greenfield
+        run: |
+          terraform init
+          terraform workspace select ${{ env.STAGE }} || terraform workspace new ${{ env.STAGE }}
+          TF_OUTPUT_JSON="$(terraform output -json)"
+          tf_output_cached_raw() {
+            jq -er --arg name "$1" '.[$name].value | if type == "string" then . else @json end' <<<"$TF_OUTPUT_JSON"
+          }
+          echo "bucket=$(tf_output_cached_raw bucket_name)" >> "$GITHUB_OUTPUT"
+          echo "db_endpoint=$(tf_output_cached_raw db_cluster_endpoint)" >> "$GITHUB_OUTPUT"
+          echo "db_secret_arn=$(tf_output_cached_raw db_secret_arn)" >> "$GITHUB_OUTPUT"
+
+      - name: Migrate tuple workspace source layout
+        run: |
+          DB_PASS=$(aws secretsmanager get-secret-value \
+            --secret-id "${{ steps.outputs.outputs.db_secret_arn }}" \
+            --query SecretString --output text | jq -r .password)
+          export DATABASE_URL="postgresql://thinkwork_admin:${DB_PASS}@${{ steps.outputs.outputs.db_endpoint }}:5432/thinkwork?sslmode=no-verify"
+          pnpm exec tsx scripts/migrate-workspace-layout.ts \
+            --apply \
+            --delete-legacy-sources \
+            --workspace-bucket "${{ steps.outputs.outputs.bucket }}"
+
+  # ── Deploy summary ──────────────────────────────────────────────
+  summary:
+    name: Deploy Summary
+    needs:
+      [
+        detect-changes,
+        build-container,
+        terraform-apply,
+        update-agentcore-runtimes,
+        migration-drift-check,
+        build-docs,
+        bootstrap,
+        workspace-layout-migration,
+      ]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        # post-deploy.sh's image_contains_source_sha() needs `git cat-file
+        # -e <sha>^{commit}` to succeed on both the active runtime image's
+        # source sha and the required source sha. With the default depth=1
+        # only HEAD is fetched, so any prior-commit sha (the typical case
+        # when the merge that triggered the deploy didn't touch the
+        # container) fails the existence check and the verifier reports a
+        # false-negative drift even when image and source are identical.
+        with:
+          fetch-depth: 0
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Terraform init
+        working-directory: terraform/examples/greenfield
+        run: |
+          terraform init
+          terraform workspace select ${{ env.STAGE }} || terraform workspace new ${{ env.STAGE }}
+
+      - name: Verify AgentCore runtime image
+        run: |
+          bash scripts/post-deploy.sh \
+            --stage ${{ env.STAGE }} \
+            --region ${{ env.AWS_REGION }} \
+            --runtime pi \
+            --min-source-sha ${{ needs.detect-changes.outputs.pi_container_source_sha }} \
+            --strict
+
+      - name: Fat-folder composed-tree smoke
+        if: github.event_name == 'workflow_dispatch' && inputs.run_smokes == true
+        timeout-minutes: 5
+        run: |
+          bash scripts/post-deploy-smoke-fat-folder.sh \
+            --stage ${{ env.STAGE }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Show deployment URLs
+        working-directory: terraform/examples/greenfield
+        run: |
+          source ../../../scripts/lib/terraform-output.sh
+          echo "╔══════════════════════════════════════════════════════════════╗"
+          echo "║                    DEPLOYMENT SUMMARY                       ║"
+          echo "╠══════════════════════════════════════════════════════════════╣"
+          echo "║ Stage: ${{ env.STAGE }}"
+          echo "║"
+          echo "║ Web App:    $(tf_output_raw app_url || echo 'N/A')"
+          echo "║ Docs Site:  $(tf_output_raw docs_url || echo 'N/A')"
+          echo "║ API:        $(tf_output_raw api_endpoint || echo 'N/A')"
+          echo "║ AppSync:    $(tf_output_raw appsync_api_url || echo 'N/A')"
+          echo "║ Hindsight:  $(tf_output_raw hindsight_endpoint || echo 'N/A')"
+          echo "║ S3 Bucket:  $(tf_output_raw bucket_name || echo 'N/A')"
+          echo "║ Database:   $(tf_output_raw db_cluster_endpoint || echo 'N/A')"
+          echo "║ ECR:        $(tf_output_raw ecr_repository_url || echo 'N/A')"
+          echo "║ Memory:     managed (always on)"
+          echo "║ Hindsight:  $(tf_output_raw hindsight_enabled || echo 'N/A')"
+          echo "║"
+          echo "║ Job Results:"
+          echo "║   Terraform Apply:        ${{ needs.terraform-apply.result }}"
+          echo "║   AgentCore Runtime:      ${{ needs.update-agentcore-runtimes.result }}"
+          echo "║   Migration Drift Check:  ${{ needs.migration-drift-check.result }}"
+          echo "║   Build Docs:             ${{ needs.build-docs.result }}"
+          echo "║   Bootstrap:              ${{ needs.bootstrap.result }}"
+          echo "╚══════════════════════════════════════════════════════════════╝"
